@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Gtnh</RootNamespace>
+    <AssemblyName>Gtnh.Core</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="versions.json" />
+    <InternalsVisibleTo Include="Gtnh.Tests" />
+  </ItemGroup>
+</Project>
