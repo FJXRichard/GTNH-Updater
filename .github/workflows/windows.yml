@@ -4,12 +4,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      packs:
+        description: '额外下载官方双端整合包并迁移模拟存档（仅 GitHub 托管机）'
+        type: choice
+        required: true
+        default: skip
+        options: [skip, modern, java8]
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
+  group: windows-${{ github.event_name }}-${{ github.ref }}-${{ inputs.packs || 'skip' }}
   cancel-in-progress: true
 
 jobs:
@@ -17,17 +24,18 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 8.0.x
       - name: Memory checks
         run: dotnet run --project Tests -c Release
       - name: Synthetic client and server migration
-        id: fixtures
         run: dotnet run --project Tests -c Release --no-build -- --small-fixtures
+      - name: Compile the optional official pack checks without downloading packs
+        run: dotnet build CloudTests -c Release -m:1
       - name: Publish Windows x64
         if: success() || failure()
         id: publish
@@ -55,3 +63,23 @@ jobs:
             if (!$p.HasExited) { $p.Kill() }
             $p.Dispose()
           }
+
+  official:
+    if: github.event_name == 'workflow_dispatch' && (inputs.packs == 'modern' || inputs.packs == 'java8')
+    needs: verify
+    runs-on: windows-2025
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.x
+      - name: Download, verify and migrate both sides with synthetic worlds
+        env:
+          GTNH_TEST_HOST: ${{ runner.environment }}
+          GTNH_TEST_PACKS: ${{ inputs.packs }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: dotnet run --project CloudTests -c Release
