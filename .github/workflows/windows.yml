@@ -11,6 +11,10 @@ on:
         required: true
         default: skip
         options: [skip, modern, java8]
+      release:
+        description: '同时校验并测试 GitHub Release 的同版本 EXE'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,29 +44,20 @@ jobs:
         if: success() || failure()
         id: publish
         run: dotnet publish Desktop/Desktop.csproj -c Release -r win-x64 -m:1 -p:PublishProfile=Windows -o artifacts/win-x64
-      - name: Open and close the packaged WPF window
+      - name: Exercise the built Windows application
         if: "!cancelled() && steps.publish.outcome == 'success'"
         timeout-minutes: 2
-        shell: pwsh
-        run: |
-          $p = Start-Process -FilePath ./artifacts/win-x64/GTNH-Updater.exe -PassThru
-          try {
-            for ($i = 0; $i -lt 60; $i++) {
-              Start-Sleep -Milliseconds 500
-              $p.Refresh()
-              if ($p.HasExited) { throw "Early exit $($p.ExitCode)" }
-              if ($p.MainWindowTitle -eq 'GTNH 更新器' -and $p.Responding) { break }
-            }
-            if ($i -eq 60) { throw "Unexpected window '$($p.MainWindowTitle)'" }
-            Start-Sleep -Seconds 2
-            if (!$p.CloseMainWindow() -or !$p.WaitForExit(15000) -or $p.ExitCode -ne 0) {
-              throw 'Window failed to close normally'
-            }
-            Write-Output 'PASS packaged WPF startup and shutdown'
-          } finally {
-            if (!$p.HasExited) { $p.Kill() }
-            $p.Dispose()
-          }
+        shell: powershell
+        env:
+          GTNH_TEST_HOST: ${{ runner.environment }}
+        run: ./.github/scripts/Test-Window.ps1
+      - name: Verify the released EXE and exercise its UI
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        timeout-minutes: 3
+        shell: powershell
+        env:
+          GTNH_TEST_HOST: ${{ runner.environment }}
+        run: ./.github/scripts/Test-Window.ps1 -Published
 
   official:
     if: github.event_name == 'workflow_dispatch' && (inputs.packs == 'modern' || inputs.packs == 'java8')

@@ -159,8 +159,16 @@ Sandbox.Put(plan.Sides[0].Destination,"keep","sentinel");
 await RejectAsync(()=>updater.Execute(plan,true,Silent,default),"target created after preview");
 Check(Read(plan.Sides[0].Destination,"keep")=="sentinel","existing data never overwritten");
 plan=await Preview(selected,server);
-var cts=new CancellationTokenSource();
-await RejectAsync(()=>updater.Execute(plan,true,p=>{if(p.Side==Side.Server && p.Phase=="migrate")cts.Cancel();},cts.Token),"cancel while preparing second side");
+using var cts=new CancellationTokenSource();
+try
+{
+    await updater.Execute(plan,true,p=>{if(p.Side==Side.Server && p.Phase=="migrate")cts.Cancel();},cts.Token);
+    throw new Exception("Expected cancellation while preparing the second side");
+}
+catch(OperationCanceledException ex) when(cts.IsCancellationRequested && ex.CancellationToken==cts.Token)
+{
+    Check(true,"cancel while preparing second side");
+}
 Check(plan.Sides.All(p=>!Directory.Exists(p.Destination)),"publish waits for both sides");
 NoStage();Unchanged("cancellation");
 var failed=await Preview(selected,server);
@@ -197,6 +205,29 @@ Check(Exists(cs.Destination,"Factory 世界/opencomputers/drive/example.lua") &&
 Check(Read(cs.Destination,"Factory 世界/opencomputers/drive/session.lock")=="user file","only the world root's session lock is skipped");
 Check(Read(cs.Destination,"ops.json").Contains("tester") && Read(cs.Destination,"eula.txt")=="eula=false" && Read(cs.Destination,"startserver-java9.bat")=="new command","player lists, EULA unchanged, fresh launch scripts");
 Check(File.Exists(s.ClientFile)&&File.Exists(s.ServerFile),"user-provided ZIPs preserved");
+// Deliberately non-executable markers. Only inspect ProcessStartInfo, never start a process.
+var portable=Path.Combine(s.Root,"启动器 Portable");
+Sandbox.Put(portable,"prismlauncher.exe","synthetic marker");
+Sandbox.Put(portable,"prismlauncher.cfg","[General]\nInstanceDir=../instances\n");
+var prism=Launcher.Resolve(Path.Combine(portable,"prismlauncher.exe"),s.Root);
+Check(prism.Connected && prism.Automatic && prism.DataRoot==portable &&
+    prism.InstanceRoot==Path.GetDirectoryName(cc.Destination),"portable Prism resolves its relative instance library");
+var command=Launcher.Command(prism,cc.Destination);
+Check(!command.UseShellExecute && command.FileName==prism.Exe &&
+    command.ArgumentList.SequenceEqual(new[]{"--dir",portable,"--launch",Path.GetFileName(cc.Destination)}),
+    "Prism uses the exact new folder ID as one argument, with no world or server");
+Check(Launcher.Command(prism).ArgumentList.SequenceEqual(new[]{"--dir",portable}),"opening Prism alone selects no instance");
+Reject(()=>Launcher.Command(prism,cs.Destination),"reject server outside the launcher's library");
+var custom=Path.Combine(s.Root,"Manual Data");
+Sandbox.Put(custom,"prismlauncher.cfg","InstanceDir=../instances\n");
+var manual=Launcher.Resolve(prism.Exe,s.Root,custom,false);
+Check(!manual.Automatic && Launcher.Command(manual,cc.Destination).ArgumentList[1]==custom,"manual Prism data directory override");
+Sandbox.Put(custom,"prismlauncher.cfg","InstanceDir=../elsewhere\n");
+Reject(()=>Launcher.Command(manual,cc.Destination),"a changed library must be rechecked before launch");
+Sandbox.Put(portable,"alternative.exe","synthetic marker");
+var other=Launcher.Resolve(Path.Combine(portable,"alternative.exe"),s.Root,"",false);
+Check(Launcher.Command(other).ArgumentList.Count==0,"unrecognized executable receives no launch arguments");
+Reject(()=>Launcher.Command(other,cc.Destination),"unrecognized launchers cannot start an instance directly");
 File.WriteAllText(Path.Combine(dst,"saves/测试世界/level.dat"),"simulate later use");
 Unchanged("new-world independence");
 var standalone=await Preview(server with{Groups=["world"]});
