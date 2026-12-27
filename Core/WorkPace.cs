@@ -12,11 +12,11 @@ public sealed class WorkPace(int mib=8)
     private readonly ManualResetEventSlim ready=new(true);
     private readonly object sync=new();
     private double due;
-    private bool stalled, throttled;
-    private long pending,slowWindow;
-    private int slowCount;
-    public bool Throttled=>Volatile.Read(ref throttled);
-    public int EffectiveMiB=>Throttled?2:MiB;
+    private bool stalled;
+    private long pending,previousSlow=-1,olderSlow=-1,healthySince=-1,lastGood=-1;
+    private int goodCount,limit=Normalize(mib);
+    public bool Throttled=>EffectiveMiB<MiB;
+    public int EffectiveMiB=>Volatile.Read(ref limit);
     public bool Paused=>!ready.IsSet;
     // The existing progress timer can detect an outstanding slow I/O without
     // starting another timer, polling the drive, or abandoning an open handle.
@@ -51,7 +51,9 @@ public sealed class WorkPace(int mib=8)
         lock(sync)
         {
             double now=Stopwatch.GetTimestamp()*1000d/Stopwatch.Frequency;
-            double cost=Throttled ? 1000d*bytes/(2*1024*1024)+(file?125:scan?24:0) : Cost(MiB,bytes,file,scan);
+            int effective=EffectiveMiB;
+            double cost=effective==2 ? 1000d*bytes/(2*1024*1024)+(file?125:scan?24:0) :
+                Cost(effective,bytes,file,scan)+(effective<MiB?(file?35:scan?6:0):0);
             due=Math.Max(now,due)+cost;
             delay=due-now;
         }
@@ -72,15 +74,32 @@ public sealed class WorkPace(int mib=8)
         using(Measure())io();
         Check(token);
     }
-    internal void RecordLatency(TimeSpan elapsed)
+    internal void RecordLatency(TimeSpan elapsed)=>RecordLatency(elapsed,Stopwatch.GetTimestamp());
+    // Only the single I/O worker changes the sample history. A pause, idle time,
+    // or a gap between download phases cannot count as healthy disk activity.
+    internal void RecordLatency(TimeSpan elapsed,long now)
     {
+        if(Volatile.Read(ref stalled))return;
         if(elapsed>=TimeSpan.FromSeconds(3)){Stop();return;}
-        if(elapsed<TimeSpan.FromMilliseconds(500))return;
-        Volatile.Write(ref throttled,true);
-        long now=Stopwatch.GetTimestamp();
-        if(slowCount==0||Stopwatch.GetElapsedTime(slowWindow,now)>TimeSpan.FromSeconds(30))
-        {slowWindow=now;slowCount=0;}
-        if(++slowCount>=3)Stop();
+        if(elapsed>=TimeSpan.FromMilliseconds(500))
+        {
+            if(olderSlow>=0 && Stopwatch.GetElapsedTime(olderSlow,now)<=TimeSpan.FromSeconds(30))
+            {Stop();return;}
+            olderSlow=previousSlow;previousSlow=now;
+            Volatile.Write(ref limit,2);
+            healthySince=lastGood=-1;goodCount=0;
+            return;
+        }
+        if(!Throttled)return;
+        if(elapsed>=TimeSpan.FromMilliseconds(250)){healthySince=lastGood=-1;goodCount=0;return;}
+        if(healthySince<0 || Stopwatch.GetElapsedTime(lastGood,now)>TimeSpan.FromSeconds(2))
+        {healthySince=now;goodCount=0;}
+        lastGood=now;
+        if(++goodCount>=128 && Stopwatch.GetElapsedTime(healthySince,now)>=TimeSpan.FromMinutes(1))
+        {
+            Volatile.Write(ref limit,Math.Min(MiB,EffectiveMiB*2));
+            healthySince=lastGood=-1;goodCount=0;
+        }
     }
     public readonly struct IoSample : IDisposable
     {

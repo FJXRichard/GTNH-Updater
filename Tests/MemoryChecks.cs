@@ -53,6 +53,28 @@ internal static class MemoryChecks
         bool wrote=false;
         Reject(()=>adaptive.RunIo(()=>wrote=true,default),"three slow samples in thirty seconds trip the storage guard");
         Assert(!wrote && adaptive.SlowDisk,"no new write after repeated slow samples");
+        long At(double seconds)=>(long)(seconds*System.Diagnostics.Stopwatch.Frequency);
+        var isolated=new WorkPace(8);
+        void Good(double begin,int n,double spacing)
+        {
+            for(int i=0;i<n;i++)isolated.RecordLatency(TimeSpan.FromMilliseconds(2),At(begin+i*spacing));
+        }
+        isolated.RecordLatency(TimeSpan.FromMilliseconds(510),At(0));
+        Good(1,150,.1);
+        Assert(isolated.EffectiveMiB==2,"a burst of fast reads cannot immediately undo throttling");
+        Good(120,64,1);
+        Assert(isolated.EffectiveMiB==2,"idle time cannot recover throughput without enough healthy samples");
+        Good(184,64,.1);
+        Assert(isolated.EffectiveMiB==4,"one stable minute and 128 samples recover one step");
+        Good(191,160,.5);
+        Assert(isolated.EffectiveMiB==8&&!isolated.Throttled,"a second stable interval restores the selected limit");
+        isolated.RecordLatency(TimeSpan.FromMilliseconds(600),At(280));
+        Assert(isolated.EffectiveMiB==2&&!isolated.SlowDisk,"a new slow sample immediately restores protective pacing");
+        var sliding=new WorkPace();
+        foreach(int second in new[]{0,28,31,34})sliding.RecordLatency(TimeSpan.FromMilliseconds(500),At(second));
+        Assert(sliding.SlowDisk,"three slow samples across a former time window boundary still stop processing");
+        for(int i=0;i<300;i++)sliding.RecordLatency(TimeSpan.Zero,At(40+i));
+        Assert(sliding.SlowDisk,"a hard stop cannot auto-resume");
         Assert(Downloads.CheckpointBytes==64L*1024*1024,"sparse journal checkpoints");
         var now=DateTime.UtcNow;
         foreach(var eventId in new[]{508,510,533})
