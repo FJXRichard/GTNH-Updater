@@ -1,0 +1,57 @@
+name: Windows cloud tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Memory checks
+        run: dotnet run --project Tests -c Release
+      - name: Synthetic client and server migration
+        id: fixtures
+        run: dotnet run --project Tests -c Release --no-build -- --small-fixtures
+      - name: Publish Windows x64
+        if: success() || failure()
+        id: publish
+        run: dotnet publish Desktop/Desktop.csproj -c Release -r win-x64 -m:1 -p:PublishProfile=Windows -o artifacts/win-x64
+      - name: Open and close the packaged WPF window
+        if: "!cancelled() && steps.publish.outcome == 'success'"
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ./artifacts/win-x64/GTNH-Updater.exe -PassThru
+          try {
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              $p.Refresh()
+              if ($p.HasExited) { throw "Early exit $($p.ExitCode)" }
+              if ($p.MainWindowTitle -eq 'GTNH 更新器' -and $p.Responding) { break }
+            }
+            if ($i -eq 60) { throw "Unexpected window '$($p.MainWindowTitle)'" }
+            Start-Sleep -Seconds 2
+            if (!$p.CloseMainWindow() -or !$p.WaitForExit(15000) -or $p.ExitCode -ne 0) {
+              throw 'Window failed to close normally'
+            }
+            Write-Output 'PASS packaged WPF startup and shutdown'
+          } finally {
+            if (!$p.HasExited) { $p.Kill() }
+            $p.Dispose()
+          }
