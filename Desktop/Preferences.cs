@@ -68,7 +68,7 @@ internal sealed partial class AppWindow
             if(!File.Exists(Path.Combine(chosen,name)))throw new IOException("这里找不到 "+name+"，请选择启动器的数据根目录。");
             next=settings with{LauncherExe=launcher.Exe,LauncherData=chosen,LauncherOff=false};
         }
-        launcher=Launchers.Find(next);
+        SetLauncher(Launchers.Find(next));
         settings=next;launcherIssue=null;Changed();Render(true);
     }
     private void SetLibrary(Side side,bool reset)
@@ -97,17 +97,25 @@ internal sealed partial class AppWindow
         }
         settings=settings with{Cache=location};Changed();Render(true);
     }
-    private void CheckCache()
+    private async void CheckCache()
     {
-        var dl=new Downloads(http,Cache);
-        var files=dl.List(catalog);
+        var path=Cache;
+        var files=await RunJob("检查缓存",(pace,_,ct)=>{
+            CacheItem[] items=[];
+            pace.RunIo(()=>items=new Downloads(http,path,pace).List(catalog),ct);
+            return Task.FromResult(items);
+        },View.Settings);
+        if(files==null||leaving)return;
         var scratch=files.Where(f=>f.Temporary).ToArray();
         var msg=$"已管理 {files.Length} 个文件，共 {Format.Bytes(files.Sum(f=>f.Bytes))}。\n可清理的临时文件 {scratch.Length} 个，共 {Format.Bytes(scratch.Sum(f=>f.Bytes))}。";
         if(scratch.Length==0){MessageBox.Show(this,msg,"安装包目录",MessageBoxButton.OK,MessageBoxImage.Information);return;}
         if(Ask(this,msg+"\n\n确认清理这些临时文件？未完成的下载会失去续传进度。"))
         {
-            dl.ClearTemporary(catalog);
-            transient="已清理下载临时文件。";Render(true);
+            var ok=await RunJob("清理临时下载",(pace,_,ct)=>{
+                new Downloads(http,path,pace).ClearTemporary(catalog,ct);
+                return Task.FromResult("已清理下载临时文件。");
+            },View.Settings);
+            if(ok!=null&&!leaving){transient=ok;Render(true);}
         }
     }
 

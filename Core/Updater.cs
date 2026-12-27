@@ -22,7 +22,7 @@ public sealed class Updater(Catalog catalog, Downloads downloads)
     {
         if (!confirmedClosed) throw new InvalidOperationException("请先确认已正常退出选中的游戏或服务器。");
         if (plan.Sides.Length is <1 or >2) throw new InvalidDataException("迁移预览无效。");
-        CheckOutputs(plan);
+        downloads.Pace.RunIo(()=>CheckOutputs(plan),token);
         var prepared = new List<(SidePlan Side,string Stage,CompletedTarget Result)>();
         var published = new List<CompletedTarget>();
         var owned = new HashSet<string>(Format.Names);
@@ -43,21 +43,22 @@ public sealed class Updater(Catalog catalog, Downloads downloads)
                 var package=lease.File;
                 var targetParent = Path.GetDirectoryName(side.Destination)!;
                 var stage = Path.Combine(targetParent,".gtnh-stage-"+Guid.NewGuid().ToString("N"));
-                CheckOutputs(plan);
-                Paths.CheckOutput(stage,plan.Sides.Select(s=>s.Source.Root));
-                Directory.CreateDirectory(stage);
+                downloads.Pace.RunIo(()=>CheckOutputs(plan),token);
+                downloads.Pace.RunIo(()=>Paths.CheckOutput(stage,plan.Sides.Select(s=>s.Source.Root)),token);
+                using(downloads.Pace.Measure())Directory.CreateDirectory(stage);
                 owned.Add(stage);
+                downloads.Pace.Check(token);
                 CompletedTarget result;
-                using (var archive = new PackArchive(lease.Stream,side.Package))
+                using (var archive = PackArchive.Open(lease.Stream,side.Package,downloads.Pace,token))
                 {
-                    Downloads.EnsureSpace(stage,archive.Bytes+side.MigrationBytes);
+                    downloads.Pace.RunIo(()=>Downloads.EnsureSpace(stage,archive.Bytes+side.MigrationBytes),token);
                     var meter = new ProgressMeter(side.Source.Side,progress);
                     archive.Process(stage,(current,max)=>meter.Emit("extract","展开并校验官方文件",current,max),token,downloads.Pace);
                     var game = archive.GameFolder.Length==0 ? stage : Paths.Under(stage,archive.GameFolder);
                     token.ThrowIfCancellationRequested();
                     using var baselineStream = string.IsNullOrWhiteSpace(side.Target.BaselineZip) ? null : File.OpenRead(side.Target.BaselineZip);
-                    using var baseline = baselineStream == null ? null : new PackArchive(baselineStream,
-                        new Package(side.Source.Side,side.Source.Java,side.Source.Version,""));
+                    using var baseline = baselineStream == null ? null : PackArchive.Open(baselineStream,
+                        new Package(side.Source.Side,side.Source.Java,side.Source.Version,""),downloads.Pace,token);
                     result = Migration.Apply(side,stage,game,package,baseline,progress,token,downloads.Pace);
                 }
                 downloads.Pace.Check(token);
@@ -66,25 +67,27 @@ public sealed class Updater(Catalog catalog, Downloads downloads)
                 if (string.IsNullOrWhiteSpace(side.Target.LocalZip))
                 {
                     try { downloads.RemoveTemporary(package); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    catch (Exception e) when (!downloads.Pace.SlowDisk && e is IOException or UnauthorizedAccessException)
                     { warnings.Add($"临时包未能自动清理：{package.Package.FileName}"); }
+                    downloads.Pace.Check(token);
                 }
             }
 
             report(new("preflight","最后一次核对来源文件与目标目录",Fraction:0.97));
             foreach (var side in plan.Sides) Migration.CheckSource(side,token,downloads.Pace);
             downloads.Pace.Check(token);
-            CheckOutputs(plan);
+            downloads.Pace.RunIo(()=>CheckOutputs(plan),token);
             token.ThrowIfCancellationRequested();
             report(new("finalize","保存已验证的新实例",Fraction:0.99));
             // Both sides have passed checks. Rename only the newly built siblings. Never
             // replace, move or clean an existing instance, even on a partial publish.
             foreach (var (side,stage,result) in prepared)
             {
-                Paths.CheckOutput(side.Destination,plan.Sides.Select(s=>s.Source.Root));
-                Directory.Move(stage,side.Destination);
+                downloads.Pace.RunIo(()=>Paths.CheckOutput(side.Destination,plan.Sides.Select(s=>s.Source.Root)),token);
+                using(downloads.Pace.Measure())Directory.Move(stage,side.Destination);
                 owned.Remove(stage);
                 published.Add(result);
+                if(downloads.Pace.SlowDisk)throw new SlowStorageException();
             }
             report(new("done","新实例已就绪",Fraction:1));
             return new(DateTime.Now,"update","ok",plan.Version,published.ToArray(),

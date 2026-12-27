@@ -25,10 +25,12 @@ $files = @(
     'Core/Instances.cs','Core/Launcher.cs','Core/Migration.cs','Core/Models.cs','Core/PackArchive.cs',
     'Core/Paths.cs','Core/Planner.cs','Core/Updater.cs','Core/WorkPace.cs','Core/versions.json',
     'Desktop/Desktop.csproj','Desktop/Home.cs','Desktop/Launchers.cs','Desktop/Program.cs',
-    'Desktop/Operations.cs','Desktop/Preferences.cs','Desktop/Ui.cs','Desktop/Theme.xaml',
+    'Desktop/Operations.cs','Desktop/Preferences.cs','Desktop/StorageGuard.cs','Desktop/Ui.cs','Desktop/Theme.xaml',
     'Desktop/Properties/PublishProfiles/Windows.pubxml','Desktop/Art/factory.svg','Desktop/Art/icon.ico','Desktop/Art/paths.json',
     'Tests/MemoryChecks.cs','Tests/NetworkTests.cs','Tests/Program.cs','Tests/Sandbox.cs','Tests/Tests.csproj',
-    'tools/icon.mjs','tools/factory.mjs','tools/package.ps1'
+    'tools/icon.mjs','tools/factory.mjs','tools/package.ps1',
+    'CloudTests/Program.cs','CloudTests/CloudTests.csproj',
+    '.github/workflows/windows.yml','.github/scripts/Test-Window.ps1'
 )
 $archive = [IO.Compression.ZipFile]::Open((Join-Path $out "$prefix-source.zip"), 'Create')
 try {

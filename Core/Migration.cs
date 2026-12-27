@@ -8,7 +8,10 @@ internal static class Migration
 {
     public static void CheckSource(SidePlan plan,CancellationToken token,WorkPace pace)
     {
-        var now = Instances.Inspect(plan.Source.Root,plan.Source.Side);
+        pace.Check(token);
+        Installation now;
+        using(pace.Measure())now=Instances.Inspect(plan.Source.Root,plan.Source.Side);
+        pace.Check(token);
         if (now.Busy) throw new IOException($"{plan.Package.Label}日志仍被占用。请先正常退出游戏或停服，再重新预览。");
         if (now.Version != plan.Source.Version || now.World != plan.Source.World || now.Game != plan.Source.Game || now.Java != plan.Source.Java)
             throw new IOException("来源实例信息发生变化，请重新预览。");
@@ -36,6 +39,7 @@ internal static class Migration
         }
         var buffer = ArrayPool<byte>.Shared.Rent(WorkPace.BufferSize);
         var checkedDirectories = new HashSet<string>(Format.Names);
+        var createdDirectories = new HashSet<string>(Format.Names);
         try
         {
             foreach (var file in plan.Files)
@@ -43,9 +47,10 @@ internal static class Migration
                 pace.File(token);
                 var target = Paths.Under(file.Action==FileAction.Launcher ? stage : game,file.Relative);
                 var sourceFolder=Path.GetDirectoryName(file.Source)!;
-                if (checkedDirectories.Add(sourceFolder)) Paths.CheckParents(sourceFolder);
-                Paths.Regular(file.Source);
-                using(pace.Measure())Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                if (checkedDirectories.Add(sourceFolder)) pace.RunIo(()=>Paths.CheckParents(sourceFolder),token);
+                pace.RunIo(()=>Paths.Regular(file.Source),token);
+                var parent=Path.GetDirectoryName(target)!;
+                if(createdDirectories.Add(parent))pace.RunIo(()=>Directory.CreateDirectory(parent),token);
                 bool included = true;
                 if(file.Action is FileAction.Config or FileAction.Vanilla or FileAction.LocalConfig or FileAction.Launcher)
                 {
@@ -58,17 +63,21 @@ internal static class Migration
                         // Written once below, even when no preferences were selected.
                         break;
                     case FileAction.Config:
-                        changed += ConfigMerge.MergeFile(file,target,baseline,notes);
+                        pace.RunIo(()=>changed+=ConfigMerge.MergeFile(file,target,baseline,notes),token);
                         break;
                     case FileAction.LocalConfig:
-                        ConfigMerge.LocalConfig(plan,game,file.Source,target);
+                        pace.RunIo(()=>ConfigMerge.LocalConfig(plan,game,file.Source,target),token);
                         included = File.Exists(target);
                         break;
                     case FileAction.Vanilla:
                         string defaults = File.Exists(target) ? target : Path.Combine(game,"config","defaultoptions.txt");
-                        var input = File.ReadAllText(file.Source,new UTF8Encoding(false,true));
-                        var vanilla = ConfigMerge.Vanilla(input,File.Exists(defaults)?File.ReadAllText(defaults):"",plan.Target.Groups);
-                        if (vanilla.Trim().Length>0) File.WriteAllText(target,vanilla); else included=false;
+                        string input,stock;
+                        using(pace.Measure())input=File.ReadAllText(file.Source,new UTF8Encoding(false,true));
+                        pace.Check(token);
+                        using(pace.Measure())stock=File.Exists(defaults)?File.ReadAllText(defaults):"";
+                        pace.Check(token);
+                        var vanilla = ConfigMerge.Vanilla(input,stock,plan.Target.Groups);
+                        if (vanilla.Trim().Length>0) pace.RunIo(()=>File.WriteAllText(target,vanilla),token); else included=false;
                         break;
                     default:
                         if (file.Action == FileAction.Resource && File.Exists(target))
@@ -99,24 +108,36 @@ internal static class Migration
         finally { ArrayPool<byte>.Shared.Return(buffer); }
 
         pace.Check(token);
-        if (plan.Source.Side==Side.Client) ConfigMerge.Launcher(plan,stage);
-        else ConfigMerge.Properties(plan,game);
+        if (plan.Source.Side==Side.Client) pace.RunIo(()=>ConfigMerge.Launcher(plan,stage),token);
+        else pace.RunIo(()=>ConfigMerge.Properties(plan,game),token);
         if (changed>0) notes.Add($"已合并 {changed:N0} 项模组设置或配置文件。");
         if (conflicts>0) notes.Add($"已保留新版的 {conflicts:N0} 个同名资源文件。");
         if (plan.Source.Side == Side.Server) notes.Add("启动前检查新版脚本的 Java、内存、端口和外部服务路径。旧启动脚本不会自动执行。");
-        var installed = Instances.Inspect(stage,plan.Source.Side);
+        Installation installed;
+        using(pace.Measure())installed=Instances.Inspect(stage,plan.Source.Side);
+        pace.Check(token);
         if (!Format.Names.Equals(installed.Version,plan.Package.Version)) throw new InvalidDataException("迁移后整合包版本发生变化。");
         return new(plan.Source.Side,plan.Source.Root,plan.Destination,plan.Source.Version,plan.Package.Version,
-            copied,bytes,plan.Package.FileName,pack.Sha256,plan.Totals.Select(g=>g.Name).ToArray(),notes.ToArray());
+            copied,bytes,plan.Package.FileName,pack.Sha256,plan.Totals.Select(g=>g.Name).ToArray(),notes.ToArray())
+        {
+            Installed=installed with {Root=plan.Destination,
+                Game=Format.Names.Equals(stage,game)?plan.Destination:Path.Combine(plan.Destination,Path.GetFileName(game)),
+                Name=installed.Name==Path.GetFileName(stage)?Path.GetFileName(plan.Destination):installed.Name}
+        };
     }
 
     // One real copy. Never create hard links, junctions or writable handles to source files.
     private static void CopyChecked(TransferFile file,string path,byte[] buffer,Action<long> report,CancellationToken token,WorkPace pace)
     {
-        using var input = new FileStream(file.Source,FileMode.Open,FileAccess.Read,FileShare.ReadWrite | FileShare.Delete,65536,FileOptions.SequentialScan);
+        FileStream source;
+        using(pace.Measure())source=new FileStream(file.Source,FileMode.Open,FileAccess.Read,FileShare.ReadWrite | FileShare.Delete,WorkPace.BufferSize,FileOptions.SequentialScan);
+        using var input=source;
+        pace.Check(token);
         using var original = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long total = 0;
-        using (var output = new FileStream(path,FileMode.Create,FileAccess.Write,FileShare.None,65536,FileOptions.SequentialScan))
+        FileStream output;
+        using(pace.Measure())output=new FileStream(path,FileMode.Create,FileAccess.Write,FileShare.None,WorkPace.BufferSize,FileOptions.SequentialScan);
+        using (output)
         {
             while(true)
             {
@@ -130,7 +151,9 @@ internal static class Migration
                 using(pace.Measure())output.Write(buffer,0,n);
                 report(total);
             }
+            pace.RunIo(output.Flush,token);
         }
+        pace.Check(token);
         if (total!=file.Bytes || File.GetLastWriteTimeUtc(file.Source).Ticks!=file.Modified)
             throw new IOException($"复制时源文件发生变化：{file.Relative}");
         using (var check = File.OpenRead(path))
@@ -149,6 +172,6 @@ internal static class Migration
                 throw new IOException($"副本校验失败：{file.Relative}");
         }
         pace.Check(token);
-        File.SetLastWriteTimeUtc(path,new DateTime(file.Modified,DateTimeKind.Utc));
+        pace.RunIo(()=>File.SetLastWriteTimeUtc(path,new DateTime(file.Modified,DateTimeKind.Utc)),token);
     }
 }

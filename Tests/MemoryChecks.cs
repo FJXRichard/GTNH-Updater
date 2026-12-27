@@ -43,6 +43,26 @@ internal static class MemoryChecks
         pace.Pause(false);pace.Check(default);Assert(!pace.Paused,"resume");
         pace.RecordLatency(TimeSpan.FromSeconds(2.99));Assert(!pace.SlowDisk,"short sample below stop threshold");
         pace.RecordLatency(TimeSpan.FromSeconds(3));Reject(()=>pace.Scan(default),"slow storage halts further operations");
+        var adaptive=new WorkPace(16);
+        adaptive.RecordLatency(TimeSpan.FromMilliseconds(499));
+        Assert(!adaptive.Throttled && adaptive.EffectiveMiB==16,"normal storage uses the selected budget");
+        adaptive.RecordLatency(TimeSpan.FromMilliseconds(500));
+        Assert(adaptive.Throttled && adaptive.EffectiveMiB==2 && !adaptive.SlowDisk,"first slow sample reduces the byte budget");
+        adaptive.RecordLatency(TimeSpan.FromMilliseconds(640));
+        adaptive.RecordLatency(TimeSpan.FromMilliseconds(730));
+        bool wrote=false;
+        Reject(()=>adaptive.RunIo(()=>wrote=true,default),"three slow samples in thirty seconds trip the storage guard");
+        Assert(!wrote && adaptive.SlowDisk,"no new write after repeated slow samples");
+        Assert(Downloads.CheckpointBytes==64L*1024*1024,"sparse journal checkpoints");
+        var now=DateTime.UtcNow;
+        foreach(var eventId in new[]{508,510,533})
+            Assert(StorageHealth.IsRecentSlowWrite(eventId,now.AddMinutes(-9),now,36,@"C:\Windows\system.db",[@"c:\app",@"D:\new"]),
+                "recent slow write on a relevant drive: "+eventId);
+        Assert(!StorageHealth.IsRecentSlowWrite(508,now.AddMinutes(-10),now,22,@"C:\test",[@"C:\app"]) &&
+               !StorageHealth.IsRecentSlowWrite(533,now,now,36,@"E:\test",[@"C:\app"]) &&
+               !StorageHealth.IsRecentSlowWrite(510,now,now,1,@"C:\test",[@"C:\app"]) &&
+               !StorageHealth.IsRecentSlowWrite(1002,now,now,40,@"C:\test",[@"C:\app"]),
+               "expired, unrelated, short or non-storage events do not block updates");
         foreach(var example in new[]{"../escape","folder/../../world","x:stream","CON.txt","world."})
             Reject(()=>Paths.Relative(example),"blocked path "+example);
         var options=ConfigMerge.Vanilla("key_jump:9\nlang:zh_CN\nlastServer:ignore","lang:en_US\n",["keys"]);

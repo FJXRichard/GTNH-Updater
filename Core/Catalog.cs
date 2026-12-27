@@ -42,7 +42,7 @@ public sealed class CatalogService(HttpClient http, AppStorage storage)
             PooledConnectionLifetime = TimeSpan.FromMinutes(6),
             AutomaticDecompression = DecompressionMethods.None
         }) { Timeout = Timeout.InfiniteTimeSpan };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("GTNH-Updater/1.0.1 (Windows)");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("GTNH-Updater/"+typeof(CatalogService).Assembly.GetName().Version!.ToString(3)+" (Windows)");
         return http;
     }
 
@@ -122,7 +122,7 @@ public sealed class CatalogService(HttpClient http, AppStorage storage)
         return new(Parse(reader.ReadToEnd()), "内置清单", null, true, reason);
     }
 
-    public async Task<Catalog> Refresh(CancellationToken token)
+    public async Task<Catalog> Refresh(CancellationToken token,WorkPace? pace=null)
     {
         var errors = new List<string>();
         foreach (var endpoint in new[] { Official, Github })
@@ -139,10 +139,18 @@ public sealed class CatalogService(HttpClient http, AppStorage storage)
                 var raw = await response.Content.ReadAsStringAsync(timeout.Token);
                 var releases = Parse(raw);
                 string? warning = null;
-                try { AppStorage.Write(storage.Catalog, raw); }
+                try
+                {
+                    pace??=new WorkPace();
+                    bool same=false;
+                    pace.RunIo(()=>same=File.Exists(storage.Catalog) && File.ReadAllText(storage.Catalog)==raw,token);
+                    if(!same)pace.RunIo(()=>AppStorage.Write(storage.Catalog,raw),token);
+                }
+                catch (SlowStorageException) { throw; }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { warning = "清单已更新，但未能写入本地缓存。"; }
                 return new(releases, endpoint == Official ? "GTNH 官网" : "官方 GitHub", DateTime.Now, false, warning);
             }
+            catch (SlowStorageException) { throw; }
             catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException or OperationCanceledException or JsonException)
             {
                 token.ThrowIfCancellationRequested();

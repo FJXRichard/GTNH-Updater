@@ -58,7 +58,11 @@ public sealed record Package(Side Side, JavaKind Java, string Version, string Ur
 public sealed record PackageFile(Package Package, string Path, string Sha256, long Bytes, bool FromCache);
 
 public sealed record CompletedTarget(Side Side, string Source, string Destination, string From,
-    string To, long Files, long Bytes, string Archive, string Sha256, string[] Groups, string[] Notes);
+    string To, long Files, long Bytes, string Archive, string Sha256, string[] Groups, string[] Notes)
+{
+    // Reuse the worker's validation result instead of re-reading the output on the UI thread.
+    [JsonIgnore] public Installation? Installed {get;init;}
+}
 
 public sealed record HistoryEntry(DateTime Time, string Kind, string Status, string Version,
     CompletedTarget[] Targets, string Message, string[]? Paths = null);

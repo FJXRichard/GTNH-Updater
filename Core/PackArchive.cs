@@ -13,6 +13,14 @@ public sealed class PackArchive : IDisposable
     public long Bytes { get; private set; }
     public int Count => files.Count;
     public IEnumerable<string> Names => files.Keys;
+    public static PackArchive Open(Stream source,Package expected,WorkPace pace,CancellationToken token)
+    {
+        pace.Check(token);
+        PackArchive archive;
+        using(pace.Measure())archive=new PackArchive(source,expected);
+        try { pace.Check(token);return archive; }
+        catch { archive.Dispose();throw; }
+    }
     public string? ReadConfig(string relative)
     {
         string path = GameFolder.Length > 0 ? GameFolder + "/" + relative : relative;
@@ -98,16 +106,23 @@ public sealed class PackArchive : IDisposable
         var pace=budget??new();
         var buffer = ArrayPool<byte>.Shared.Rent(WorkPace.BufferSize);
         long current = 0;
+        var created = new HashSet<string>(Format.Names);
         try
         {
             foreach (var (path, entry) in files)
             {
                 pace.File(token);
                 string? target = destination == null ? null : Paths.Under(destination, path);
-                using (pace.Measure())
-                if (target != null) Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                if (target != null)
+                {
+                    string parent=Path.GetDirectoryName(target)!;
+                    if(created.Add(parent))pace.RunIo(()=>Directory.CreateDirectory(parent),token);
+                }
                 using var input = entry.Open();
-                using var output = target == null ? null : new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536);
+                FileStream? opened=null;
+                if(target!=null)
+                    using(pace.Measure())opened=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None,WorkPace.BufferSize);
+                using var output=opened;
                 long length = 0;
                 uint crc = uint.MaxValue;
                 while(true)
@@ -122,6 +137,7 @@ public sealed class PackArchive : IDisposable
                     using(pace.Measure()) output?.Write(buffer, 0, n);
                     progress?.Invoke(current += n, Bytes);
                 }
+                if(output!=null)pace.RunIo(output.Flush,token);
                 if (length != entry.Length || ~crc != entry.Crc32) throw new InvalidDataException($"安装包 CRC 校验失败：{path}。请重新下载。");
             }
             pace.Check(token);

@@ -62,6 +62,24 @@ jobs:
         env:
           GTNH_TEST_HOST: ${{ runner.environment }}
         run: ./.github/scripts/Test-Window.ps1 -Published
+      - name: Assemble and verify the release files
+        id: package
+        run: |
+          ./tools/package.ps1 -Binary ./artifacts/win-x64/GTNH-Updater.exe -Destination ./artifacts/release
+          $rows = Get-Content -LiteralPath ./artifacts/release/SHA256SUMS.txt
+          if ($rows.Count -ne 4) { throw 'Incomplete release manifest' }
+          foreach ($row in $rows) {
+            $sha, $name = $row -split '  ',2
+            if ((Get-FileHash -LiteralPath "./artifacts/release/$name").Hash -ne $sha) { throw "Hash mismatch for $name" }
+          }
+      - name: Keep one build for the main branch run
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GTNH-Updater-win-x64
+          path: artifacts/release/
+          retention-days: 3
+          if-no-files-found: error
       - name: Record test results
         if: "!cancelled()"
         env:
@@ -76,6 +94,7 @@ jobs:
           | 模拟下载、双端迁移、暂停取消、启动器参数 | ${{ steps.fixtures.outcome }} |
           | Windows x64 打包 | ${{ steps.publish.outcome }} |
           | 新构建的窗口交互、主题和限速 | ${{ steps.desktop.outcome }} |
+          | 发行文件与校验清单 | ${{ steps.package.outcome }} |
           | 已发布 EXE 的 SHA-256 和窗口操作（可选） | ${{ steps.binary.outcome }} |
 
           整包选项为 **$env:GTNH_TEST_PACKS**。完整下载与迁移由独立的 official 任务执行。

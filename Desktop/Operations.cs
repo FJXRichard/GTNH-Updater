@@ -16,7 +16,8 @@ internal sealed partial class AppWindow
         View back,string? kind=null,string version="") where T:class
     {
         if(Busy||leaving)return null;
-        Flush();
+        persist.Stop();
+        var paths=JobPaths();
         using var tokenSource=new CancellationTokenSource();
         var pace=new WorkPace(settings.PaceMiB);
         running=tokenSource;budget=pace;workTitle=title;
@@ -26,26 +27,38 @@ internal sealed partial class AppWindow
         T? result=null;Exception? error=null;
         try
         {
-            result=await Task.Run(()=>action(pace,p=>Volatile.Write(ref latest,p),tokenSource.Token),tokenSource.Token);
+            await saving.WaitAsync(tokenSource.Token);
+            result=await Task.Run(async()=>{
+                guard.Check(paths,pace,tokenSource.Token);
+                return await action(pace,p=>Volatile.Write(ref latest,p),tokenSource.Token);
+            },tokenSource.Token);
         }
         catch(Exception ex){error=ex;}
-        finally
-        {
-            clock.Stop();running=null;budget=null;latest=null;
-            pauseTask=cancelTask=null;phase=description=metrics=percent=null;progressFill=null;
-        }
+        if(pace.SlowDisk)guard.Hold();
         current=back;
         if(kind!=null)
         {
             last=result as HistoryEntry??new HistoryEntry(DateTime.Now,kind,error is OperationCanceledException?"cancelled":"failed",
                 version,[],error==null?"任务未完成。":Format.Error(error));
-            if(!pace.SlowDisk)
+            if(!guard.Held && !pace.SlowDisk)
             {
-                try{storage.Record(last);}
-                catch(Exception e){last=last with{Message=last.Message+"\n最近一次任务未能写入磁盘。"+Format.Error(e)};}
+                var entry=last;
+                Volatile.Write(ref latest,new ProgressInfo("finalize","保存最近一次任务",Fraction:1));
+                pace.Pause(false);
+                PaintProgress();
+                try{await Task.Run(()=>pace.RunIo(()=>storage.Record(entry),default));}
+                catch(Exception e)
+                {
+                    if(pace.SlowDisk)guard.Hold();
+                    last=entry with{Message=entry.Message+"\n最近一次任务未能写入磁盘。"+Format.Error(e)};
+                }
             }
+            else last=last with{Message=last.Message+"\n已暂停额外写入。本次结果仅在窗口内显示。"};
             current=View.Done;
         }
+        clock.Stop();running=null;budget=null;latest=null;
+        pauseTask=cancelTask=null;phase=description=metrics=percent=null;progressFill=null;
+        if(dirty&&!guard.Held)persist.Start();
         if(leaving){Close();return null;}
         if(kind==null)
         {
@@ -85,21 +98,23 @@ internal sealed partial class AppWindow
         var p=Volatile.Read(ref latest);
         bool stop=running.IsCancellationRequested;
         bool paused=budget.Paused;
-        bool final=p?.Phase is "done" or "finalize";
+        bool stalled=budget.SlowDisk;
+        bool final=stalled||p?.Phase is "done" or "finalize";
         pauseTask.IsEnabled=!stop&&!final;cancelTask.IsEnabled=!stop&&!final;
         pauseTask.Content=paused?"继续":"暂停";
         var stage=p?.Phase switch {
             "preview"=>"统计所选内容","preflight"=>"复核源文件","download"=>"下载官方安装包","verify"=>"校验安装包",
             "extract"=>"展开并校验","migrate"=>"复制与合并","finalize"=>"最终核对","done"=>"完成",_=>"准备中"
         };
-        phase.Text=stop?"正在安全停止…":paused?"已暂停":(p?.Side is Side k?Format.SideName(k)+" · ":"")+stage;
-        description!.Text=stop?"等待当前文件关闭并清理本次暂存目录。":p?.Text??"正在读取必要信息…";
+        phase.Text=stalled?"磁盘响应异常，正在停止…":stop?"正在安全停止…":paused?"已暂停":(p?.Side is Side k?Format.SideName(k)+" · ":"")+stage;
+        description!.Text=stalled?"等待 Windows 返回当前操作，不会继续批量写入或清理。":
+            stop?"等待当前文件关闭并清理本次暂存目录。":p?.Text??"正在读取必要信息…";
         double fraction=Math.Clamp(p?.Fraction??0,0,1);
         percent!.Text=fraction>0?fraction.ToString("P0"):"";
         progressFill.Width=fraction*((progressFill.Parent as FrameworkElement)?.ActualWidth??0);
         var numbers=p is{Total:>0}?Format.Bytes(p.Current)+" / "+Format.Bytes(p.Total)+"    ":"";
         var speed=p is{Rate:>0}?Format.Bytes((long)p.Rate)+"/s    ":"";
-        metrics!.Text=numbers+speed+"工作限速 "+budget.MiB+" MiB/s";
+        metrics!.Text=numbers+speed+(budget.Throttled?"存储延迟升高，已降速至 ":"工作限速 ")+budget.EffectiveMiB+" MiB/s";
     }
 
     private void DownloadPrompt()
@@ -147,8 +162,8 @@ internal sealed partial class AppWindow
         {
             var side=completed.Side;
             targets[side]=targets[side] with{Source=completed.Destination,Destination="",LocalZip="",BaselineZip="",Mods=[],Configs=[],Worlds=null};
-            try{Remember(Instances.Inspect(completed.Destination,side));}
-            catch(Exception){transient="新目录已生成，需要重新扫描以刷新版本显示。";}
+            if(completed.Installed is { } installed)Remember(installed);
+            else transient="新目录已生成，需要重新扫描以刷新版本显示。";
         }
         Changed();Render(false);
     }

@@ -45,6 +45,10 @@ internal sealed partial class AppWindow : Window
     private readonly HttpClient http;
     private readonly CatalogService service;
     private readonly DispatcherTimer persist;
+    private readonly StorageGuard guard=new();
+    private Task saving=Task.CompletedTask;
+    private bool closingSave;
+    private string detectedLibrary="";
     private readonly CancellationTokenSource lifetime=new();
     private readonly Dictionary<Side,Target> targets=new();
     private static readonly Side[] Both=[Side.Client,Side.Server];
@@ -129,7 +133,7 @@ internal sealed partial class AppWindow : Window
     private bool Matches(Release r)=>Selected().All(t=>r.Packages.Any(p=>p.Side==t.Side&&p.Java==Java(t.Side)));
     private Release? Chosen=>catalog.Releases.FirstOrDefault(r=>(manual.Length==0?r.Stable:r.Version==manual)&&Matches(r));
     private string Library(Side k)=>k==Side.Server?settings.ServerLibrary:!string.IsNullOrEmpty(settings.ClientLibrary)
-        ?settings.ClientLibrary:launcher is{SupportsInstances:true,Connected:true} && Directory.Exists(launcher.InstanceRoot)?launcher.InstanceRoot:"";
+        ?settings.ClientLibrary:detectedLibrary;
     private bool CanLaunch(string path)=>launcher is {Connected:true,SupportsInstances:true} &&
         Format.Names.Equals(Path.GetDirectoryName(path),launcher.InstanceRoot);
     private string Cache=>storage.Cache(settings);
@@ -141,10 +145,47 @@ internal sealed partial class AppWindow : Window
     private void Flush()
     {
         persist.Stop();
-        if(!dirty)return;
+        if(!dirty||guard.Held||running!=null)return;
+        if(!saving.IsCompleted){persist.Start();return;}
         settings=settings with{Saved=Both.Select(k=>targets[k] with{Destination="",BaselineZip="",LocalZip=""}).ToArray()};
-        try{storage.Save(settings);dirty=false;}
-        catch(Exception e){Error("偏好未能写入本机。\n"+Format.Error(e),this);}
+        dirty=false;
+        saving=SaveSnapshot(settings);
+    }
+    private async Task SaveSnapshot(UserSettings snapshot)
+    {
+        var pace=new WorkPace();
+        try
+        {
+            await Task.Run(()=>{
+                guard.Check([storage.Home],pace,default);
+                pace.RunIo(()=>storage.Save(snapshot),default);
+            });
+        }
+        catch(Exception e)
+        {
+            dirty=true;
+            if(pace.SlowDisk)guard.Hold();
+            if(!leaving && !Busy)
+            {
+                transient="偏好未写入，当前选择在窗口内保留。"+Format.Error(e);
+                Render(true);
+            }
+        }
+    }
+    private async Task CloseAfterSave()
+    {
+        await Task.Yield();
+        await saving;
+        Flush();
+        await saving;
+        closingSave=false;
+        Close();
+    }
+    private string[] JobPaths()
+    {
+        return new[]{storage.Home,Cache,settings.ClientLibrary,settings.ServerLibrary,detectedLibrary}
+            .Concat(targets.Values.SelectMany(t=>new[]{t.Source,t.Destination,t.LocalZip,t.BaselineZip}))
+            .Where(path=>!string.IsNullOrWhiteSpace(path)).ToArray();
     }
     private void OnClosing(object? sender,CancelEventArgs e)
     {
@@ -155,7 +196,14 @@ internal sealed partial class AppWindow : Window
             {leaving=true;CancelTask();}
             return;
         }
-        leaving=true;lifetime.Cancel();Flush();
+        if(closingSave){e.Cancel=true;return;}
+        if(leaving){lifetime.Cancel();return;}
+        leaving=true;lifetime.Cancel();persist.Stop();
+        if(!saving.IsCompleted || (dirty&&!guard.Held))
+        {
+            e.Cancel=true;closingSave=true;IsEnabled=false;
+            _=CloseAfterSave();
+        }
     }
     private void PreferencesChanged(object sender,UserPreferenceChangedEventArgs args)
     {
@@ -174,11 +222,16 @@ internal sealed partial class AppWindow : Window
     private void Connect(bool notify)
     {
         launcherIssue=null;
-        try{launcher=Launchers.Find(settings);}
-        catch(Exception ex){launcher=null;launcherIssue=Format.Error(ex);}
+        try{SetLauncher(Launchers.Find(settings));}
+        catch(Exception ex){SetLauncher(null);launcherIssue=Format.Error(ex);}
         if(notify)transient=launcher?.Connected==true?$"已连接 {launcher.Name}。":launcherIssue??"未找到启动器，请在设置中选择。";
     }
 
+    private void SetLauncher(LauncherInfo? info)
+    {
+        launcher=info;
+        detectedLibrary=info is {SupportsInstances:true,Connected:true} && Directory.Exists(info.InstanceRoot)?info.InstanceRoot:"";
+    }
     private async Task Scan(bool discover=true,bool notify=true)
     {
         if(Busy||leaving)return;
@@ -188,7 +241,12 @@ internal sealed partial class AppWindow : Window
         try
         {
             var snapshot=settings with{Saved=targets.Values.ToArray()};
-            var results=await Task.Run(()=>Launchers.Scan(snapshot,launcher,discover,lifetime.Token),lifetime.Token);
+            var paths=JobPaths();
+            var results=await Task.Run(()=>{
+                var pace=new WorkPace();
+                guard.Check(paths,pace,lifetime.Token);
+                return Launchers.Scan(snapshot,launcher,discover,lifetime.Token);
+            },lifetime.Token);
             if(leaving)return;
             installs=results;
             if(discover)
@@ -215,12 +273,20 @@ internal sealed partial class AppWindow : Window
         checking=true;transient=null;Render(true);
         try
         {
-            var result=await Task.Run(()=>service.Refresh(lifetime.Token),lifetime.Token);
+            var result=await Task.Run(async()=>{
+                var pace=new WorkPace();
+                guard.Check([storage.Home],pace,lifetime.Token);
+                return await service.Refresh(lifetime.Token,pace);
+            },lifetime.Token);
             if(leaving)return;
             catalog=result;
             if(manual.Length>0&&!result.Releases.Any(r=>r.Version==manual))manual="";
         }
-        catch(Exception e){if(!leaving)transient=Format.Error(e);}
+        catch(Exception e)
+        {
+            if(e is SlowStorageException && !guard.Held)guard.Hold();
+            if(!leaving)transient=Format.Error(e);
+        }
         finally{checking=false;if(!leaving)Render(true);}
     }
     private void Launch(string? path=null)

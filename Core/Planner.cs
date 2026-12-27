@@ -45,11 +45,20 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
 
     public async Task<Plan> Preview(Request request, Action<ProgressInfo> report, CancellationToken token)
     {
-        var (release, packs) = Resolve(request, true);
-        var sources = request.Targets.Select(t => Instances.Inspect(t.Source, t.Side)).ToArray();
+        var pace=downloads.Pace;
+        pace.Check(token);
+        Validate(request.Targets);
+        var sources = request.Targets.Select(t => {
+            Installation source;
+            using(pace.Measure())source=Instances.Inspect(t.Source,t.Side);
+            pace.Check(token);
+            return source;
+        }).ToArray();
+        var (release, packs) = Resolve(request with { Targets = request.Targets.Select((t,i) =>
+            t.Java==JavaKind.Auto?t with{Java=sources[i].Java}:t).ToArray() }, true);
         var destinations = request.Targets.Select((t,i) => string.IsNullOrWhiteSpace(t.Destination)
             ? Paths.Suggest(sources[i], release.Version,t.Side==Side.Client?clientLibrary:serverLibrary) : Paths.Full(t.Destination)).ToArray();
-        ValidateOutputs(sources, destinations, downloads.DirectoryPath);
+        pace.RunIo(()=>ValidateOutputs(sources,destinations,downloads.DirectoryPath),token);
         var sides = new List<SidePlan>();
         for (int i = 0; i < sources.Length; i++)
         {
@@ -74,7 +83,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
                 if (sources.Any(src=>Paths.Inside(baselineFile,src.Root))) throw new InvalidDataException("请从实例外选择旧版官方 ZIP。");
                 Paths.Regular(baselineFile);
                 using var baselineStream = File.OpenRead(baselineFile);
-                using var archive = new PackArchive(baselineStream,new(p.Side,input.Java,input.Version,""));
+                using var archive = PackArchive.Open(baselineStream,new(p.Side,input.Java,input.Version,""),pace,token);
                 notes.Add("已核对旧版官方 ZIP。配置合并时会跳过能确认的旧版默认值。");
             }
             if (t.Side == Side.Server && !Has(t,"world")) notes.Add("未选择服务器世界。首次启动时将创建新世界。");
@@ -88,7 +97,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
                 if (sources.Any(src => Paths.Inside(file,src.Root))) throw new InvalidDataException("请在实例之外选择官方 ZIP。");
                 Paths.Regular(file);
                 using var stream = File.OpenRead(file);
-                using var zip = new PackArchive(stream, p);
+                using var zip = PackArchive.Open(stream,p,pace,token);
                 size = stream.Length;
             }
             else if (local) size = new FileInfo(Path.Combine(downloads.DirectoryPath,p.FileName)).Length;
@@ -140,9 +149,13 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
                 if (required) throw new FileNotFoundException($"找不到已选文件：{rel}");
                 return;
             }
-            Paths.Regular(path);
-            var info = new FileInfo(path);
-            files[rel] = new TransferFile(key,path,rel,action,info.Length,info.LastWriteTimeUtc.Ticks);
+            using(pace.Measure())
+            {
+                Paths.Regular(path);
+                var info = new FileInfo(path);
+                files[rel] = new TransferFile(key,path,rel,action,info.Length,info.LastWriteTimeUtc.Ticks);
+            }
+            pace.Check(token);
             if ((files.Count % 1000) == 0) report(new("preview",$"已统计 {files.Count:N0} 个文件",source.Side));
         }
 
