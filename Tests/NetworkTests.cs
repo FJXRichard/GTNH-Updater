@@ -99,6 +99,35 @@ internal static class NetworkTests
                 d.Pace.Pause(false);
             }
         }
+        // Block only on an in-memory latch. The progress thread has to spot
+        // the ongoing wait before the worker is allowed to return.
+        var delayed=new WorkPace();
+        using(var gate=new ManualResetEventSlim(false))
+        {
+            var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool nextWrite=false;
+            var blocked=Task.Run(()=>{
+                delayed.RunIo(()=>{
+                    started.TrySetResult();
+                    if(!gate.Wait(TimeSpan.FromSeconds(15)))throw new TimeoutException("missing test release");
+                },default);
+                nextWrite=true;
+            });
+            bool observed;
+            try
+            {
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Task.Delay(3200);
+                observed=delayed.SlowDisk && !blocked.IsCompleted;
+            }
+            finally { gate.Set(); }
+            try { await blocked.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("Expected a storage stop"); }
+            catch(SlowStorageException)
+            {
+                check(observed,"progress observer detects a blocked operation before it returns");
+                check(!nextWrite,"no further write after the outstanding call completes");
+            }
+        }
         var stalled=new Downloads(http,cache);
         using var output=new MemoryStream();
         try

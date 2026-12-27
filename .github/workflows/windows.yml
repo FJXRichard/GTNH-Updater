@@ -15,17 +15,21 @@ on:
         description: '同时校验并测试 GitHub Release 的同版本 EXE'
         type: boolean
         default: false
+      previous_windows:
+        description: '改用 GitHub 托管的 Windows Server 2022（默认 2025）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.event_name }}-${{ github.ref }}-${{ inputs.packs || 'skip' }}
+  group: windows-${{ github.event_name }}-${{ github.ref }}-${{ inputs.packs || 'skip' }}-${{ inputs.previous_windows || false }}
   cancel-in-progress: true
 
 jobs:
   verify:
-    runs-on: windows-2025
+    runs-on: ${{ inputs.previous_windows && 'windows-2022' || 'windows-2025' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,7 +90,7 @@ jobs:
           GTNH_TEST_PACKS: ${{ inputs.packs || 'skip' }}
         run: |
           @"
-          ### Windows 检查
+          ### Windows 检查 · ${{ inputs.previous_windows && '2022' || '2025' }}
 
           | 项目 | 结果 |
           | --- | --- |
@@ -103,7 +107,7 @@ jobs:
   official:
     if: github.event_name == 'workflow_dispatch' && (inputs.packs == 'modern' || inputs.packs == 'java8')
     needs: verify
-    runs-on: windows-2025
+    runs-on: ${{ inputs.previous_windows && 'windows-2022' || 'windows-2025' }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
