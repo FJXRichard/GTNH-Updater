@@ -35,8 +35,10 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: Memory checks
+        id: memory
         run: dotnet run --project Tests -c Release
       - name: Synthetic client and server migration
+        id: fixtures
         run: dotnet run --project Tests -c Release --no-build -- --small-fixtures
       - name: Compile the optional official pack checks without downloading packs
         run: dotnet build CloudTests -c Release -m:1
@@ -45,6 +47,7 @@ jobs:
         id: publish
         run: dotnet publish Desktop/Desktop.csproj -c Release -r win-x64 -m:1 -p:PublishProfile=Windows -o artifacts/win-x64
       - name: Exercise the built Windows application
+        id: desktop
         if: "!cancelled() && steps.publish.outcome == 'success'"
         timeout-minutes: 2
         shell: powershell
@@ -52,12 +55,31 @@ jobs:
           GTNH_TEST_HOST: ${{ runner.environment }}
         run: ./.github/scripts/Test-Window.ps1
       - name: Verify the released EXE and exercise its UI
+        id: binary
         if: github.event_name == 'workflow_dispatch' && inputs.release
         timeout-minutes: 3
         shell: powershell
         env:
           GTNH_TEST_HOST: ${{ runner.environment }}
         run: ./.github/scripts/Test-Window.ps1 -Published
+      - name: Record test results
+        if: "!cancelled()"
+        env:
+          GTNH_TEST_PACKS: ${{ inputs.packs || 'skip' }}
+        run: |
+          @"
+          ### Windows 检查
+
+          | 项目 | 结果 |
+          | --- | --- |
+          | 内存逻辑 | ${{ steps.memory.outcome }} |
+          | 模拟下载、双端迁移、暂停取消、启动器参数 | ${{ steps.fixtures.outcome }} |
+          | Windows x64 打包 | ${{ steps.publish.outcome }} |
+          | 新构建的窗口交互、主题和限速 | ${{ steps.desktop.outcome }} |
+          | 已发布 EXE 的 SHA-256 和窗口操作（可选） | ${{ steps.binary.outcome }} |
+
+          整包选项为 **$env:GTNH_TEST_PACKS**。完整下载与迁移由独立的 official 任务执行。
+          "@ | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
 
   official:
     if: github.event_name == 'workflow_dispatch' && (inputs.packs == 'modern' || inputs.packs == 'java8')

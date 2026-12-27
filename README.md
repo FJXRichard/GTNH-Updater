@@ -1,5 +1,7 @@
 # GTNH 更新器
 
+[![Windows 云端测试](https://github.com/FJXRichard/GTNH-Updater/actions/workflows/windows.yml/badge.svg?branch=main&event=push)](https://github.com/FJXRichard/GTNH-Updater/actions/workflows/windows.yml) · [下载发行版](https://github.com/FJXRichard/GTNH-Updater/releases)
+
 一款用于 Windows x64 的 GT: New Horizons 客户端及本地服务端更新工具。支持自动选择稳定版、下载官方 ZIP、选择要迁移的数据，并在新目录创建独立实例。可以只更新一端，也可以把两端更新到同一版本。
 
 这是独立社区工具。安装包由 [GTNH 官方下载站](https://www.gtnewhorizons.com/downloads/) 提供。发行文件不包含游戏、模组、存档、账号或个人设置。
@@ -72,6 +74,21 @@
 程序校验 ZIP 结构、版本、文件大小和解压 CRC，并计算本地 SHA-256 供复核。该摘要仅用于本地文件比对，不代表官方数字签名。手工指定的 ZIP 和 EXE 应来自可信来源。
 
 偏好、版本缓存、下载目录和最后一次任务记录默认位于 `%LOCALAPPDATA%\GTNH-Updater`。程序不会上传实例路径、存档或配置，也不会读取启动器账号库。分享截图时请留意本机路径。可在设置关闭启动时的联网检查。
+
+## 在 GitHub 上测试
+
+推送到 `main` 或提交拉取请求时，GitHub 托管的 Windows 虚拟机会执行内存检查、模拟下载、客户端与服务端迁移、启动器参数检查、Windows 打包和界面操作。常规检查不下载完整整合包。顶部徽章显示 `main` 分支推送时的常规检查状态。
+
+有仓库写入权限的维护者可以进入 [Windows cloud tests](https://github.com/FJXRichard/GTNH-Updater/actions/workflows/windows.yml)，点 **Run workflow**，选择分支和需要的检查。使用自己的分支仓库时请从该仓库的 Actions 页面进入。
+
+| 选项 | 云端执行内容 |
+| --- | --- |
+| `skip`（默认） | 只运行常规检查。 |
+| `modern` | 通过常规检查后，下载官方新版 Java 客户端和服务端，校验整包并迁移模拟世界。 |
+| `java8` | 使用官方 Java 8 双端整包执行同样的检查。 |
+| 勾选测试 Release | 下载仓库已发布的同版本 EXE，对照发行清单验证 SHA-256，并检查窗口交互和偏好保存。需要已有对应版本的发行文件。 |
+
+整包检查读取在线版本清单，使用临时生成的客户端、服务端和模拟存档。写入新副本后会比对源文件内容、修改时间并检查临时文件清理。工作流不接收本地实例路径，不上传整合包或世界，不启动游戏、服务端或真实启动器。云端通过不能保证特定电脑的磁盘和驱动表现，也不能验证进入游戏后的世界兼容性。
 
 ## 从源码构建
 

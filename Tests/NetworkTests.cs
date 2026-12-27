@@ -9,6 +9,7 @@ internal static class NetworkTests
     {
         Console.WriteLine("Simulated download and recovery");
         var cp=catalog.Releases.Single(r=>r.Version=="2.9.3").Resolve(Side.Client,JavaKind.Modern);
+        await VerifyInFlightControls(cp,s.Cache,check);
         var data=File.ReadAllBytes(s.ClientFile);
         var handler=new ArchiveHandler(data);
         using var client=new HttpClient(handler);
@@ -48,6 +49,67 @@ internal static class NetworkTests
         using var gh=new HttpClient(new GithubHandler(cp));
         var fallback=await new CatalogService(gh,new AppStorage(Path.Combine(s.Root,"catalog"))).Refresh(default);
         check(!fallback.Offline && fallback.Source.Contains("GitHub") && fallback.Releases[0].Version=="2.9.3","official GitHub fallback includes only valid stable releases");
+    }
+    // Exercise the real transfer loop without a network request or a slow disk.
+    private static async Task VerifyInFlightControls(Package package,string cache,Action<bool,string> check)
+    {
+        int chunk=WorkPace.BufferSize;
+        byte[] data=new byte[2*chunk+7];
+        new Random(17).NextBytes(data);
+        using var http=new HttpClient(new ArchiveHandler(data));
+        var remote=new RemoteInfo(data.Length,"\"abc\"",true);
+        foreach(bool cancel in new[]{false,true})
+        {
+            var d=new Downloads(http,cache);
+            using var bytes=new MemoryStream();
+            using var cts=new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var paused=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var worker=Task.Run(()=>d.Transfer(bytes,package,remote,0,n=>{
+                if(bytes.Length==chunk)
+                {
+                    d.Pace.Pause(true);
+                    paused.TrySetResult();
+                }
+            },cts.Token));
+            try
+            {
+                await paused.Task.WaitAsync(cts.Token);
+                await Task.Delay(120,cts.Token);
+                check(d.Pace.Paused && !worker.IsCompleted && bytes.Length==chunk,
+                    $"in-flight pause stops after one buffer before {(cancel?"cancellation":"resume")}");
+                if(cancel)
+                {
+                    cts.Cancel();
+                    try { await worker.WaitAsync(TimeSpan.FromSeconds(3)); throw new Exception("Expected cancellation"); }
+                    catch(OperationCanceledException e) when(e.CancellationToken==cts.Token)
+                    {
+                        check(bytes.Length==chunk,"cancellation wakes a paused transfer without another write");
+                    }
+                }
+                else
+                {
+                    d.Pace.Pause(false);
+                    await worker.WaitAsync(cts.Token);
+                    check(bytes.ToArray().SequenceEqual(data),"resuming writes every remaining byte exactly once");
+                }
+            }
+            finally
+            {
+                cts.Cancel();
+                d.Pace.Pause(false);
+            }
+        }
+        var stalled=new Downloads(http,cache);
+        using var output=new MemoryStream();
+        try
+        {
+            await stalled.Transfer(output,package,remote,0,_=>stalled.Pace.RecordLatency(TimeSpan.FromSeconds(3)),default);
+            throw new Exception("Expected simulated storage stall to stop transfer");
+        }
+        catch(SlowStorageException)
+        {
+            check(output.Length==chunk && stalled.Pace.SlowDisk,"synthetic three-second latency blocks the next write");
+        }
     }
     private sealed class ArchiveHandler(byte[] data) : HttpMessageHandler
     {
