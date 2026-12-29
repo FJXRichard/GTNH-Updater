@@ -40,7 +40,6 @@ public sealed record UserSettings
     public string Theme { get; init; } = "system";
     public string Cache { get; init; } = "";
     public bool CheckOnLaunch { get; init; } = true;
-    public int PaceMiB { get; init; } = 8;
     public bool AutoScan { get; init; }
     public bool SidebarCollapsed { get; init; }
     public Target[] Saved { get; init; } = [];
@@ -119,7 +118,7 @@ public sealed class AppStorage(string home)
     public UserSettings Settings()
     {
         var value=Read<UserSettings>(Path.Combine(Home, "settings.json")) ?? new();
-        return value with{ PaceMiB=WorkPace.Normalize(value.PaceMiB), Saved=value.Saved??[] };
+        return value with{ Saved=value.Saved??[] };
     }
     public void Save(UserSettings settings) => WriteJson(Path.Combine(Home, "settings.json"), settings);
     public HistoryEntry[] History() => Read<HistoryEntry[]>(Path.Combine(Home, "last-operation.json")) ?? [];

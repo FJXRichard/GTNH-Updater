@@ -15,13 +15,13 @@ internal sealed record PackageLease(PackageFile File, FileStream Stream) : IDisp
     public void Dispose()=>Stream.Dispose();
 }
 
-public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=null)
+public sealed class Downloads(HttpClient http, string directory, UpdateControl? control=null)
 {
     private sealed class RangeIgnoredException : Exception;
-    public WorkPace Pace { get; }=pace??new();
+    public UpdateControl Control { get; }=control??new();
     public string DirectoryPath { get; } = Paths.Full(directory);
     const long Max = 4L * 1024 * 1024 * 1024;
-    const int BufferSize = WorkPace.BufferSize;
+    const int BufferSize = UpdateControl.BufferSize;
     internal const long CheckpointBytes=64L*1024*1024;
     static void Validate(Package p)
     {
@@ -58,19 +58,18 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
     private async Task<PackageLease> Inspect(Package p,string path,bool cached,bool fullCheck,
         Action<long,long> onCheck,CancellationToken token)
     {
-        Pace.File(token);
-        Pace.RunIo(()=>Paths.Regular(path),token);
-        FileStream input;
-        using(Pace.Measure())input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete,
+        Control.Check(token);
+        Paths.Regular(path);
+        FileStream input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete,
             BufferSize,FileOptions.Asynchronous);
         try
         {
-            Pace.Check(token);
-            using var archive=PackArchive.Open(input,p,Pace,token);
+            Control.Check(token);
+            using var archive=PackArchive.Open(input,p,Control,token);
             var size=input.Length;
             var total=size+(fullCheck?archive.Bytes:0L);
-            var hash=await PackArchive.Digest(input,token,Pace,(done,_)=>onCheck(done,total));
-            if(fullCheck)archive.Process(null,(done,_)=>onCheck(size+done,total),token,Pace);
+            var hash=await PackArchive.Digest(input,token,Control,(done,_)=>onCheck(done,total));
+            if(fullCheck)archive.Process(null,(done,_)=>onCheck(size+done,total),token,Control);
             return new(new(p,path,hash,size,cached),input);
         }
         catch { input.Dispose();throw; }
@@ -94,8 +93,8 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
             return await Inspect(p,Paths.Full(local),true,keep,Check,token);
 
         string path=FileAt(p);
-        Pace.RunIo(()=>Paths.OutsideGame(DirectoryPath),token);
-        Pace.RunIo(()=>Directory.CreateDirectory(DirectoryPath),token);
+        Paths.OutsideGame(DirectoryPath);
+        Directory.CreateDirectory(DirectoryPath);
         if(File.Exists(path))
         {
             var opened=await Inspect(p,path,true,keep,Check,token);
@@ -106,7 +105,7 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
                 {
                     if(stamp.Url!=p.Url||stamp.Sha256!=opened.File.Sha256||stamp.Bytes!=opened.File.Bytes)
                         throw new InvalidDataException($"下载文件已更改，请移出后重新下载：{path}");
-                    if(keep&&stamp.Temporary)Pace.RunIo(()=>AppStorage.WriteJson(path+".receipt",stamp with{Temporary=false}),token);
+                    if(keep&&stamp.Temporary)AppStorage.WriteJson(path+".receipt",stamp with{Temporary=false});
                 }
                 return opened;
             }
@@ -133,37 +132,35 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
         var watch=Stopwatch.StartNew();
         long initial=offset,saved=-1;
         // One checkpoint per 64 MiB. A normal cancellation still records the
-        // exact offset, but a stalled device receives no more journal writes.
+        // exact offset.
         void Journal()
         {
-            if(saved==offset||Pace.SlowDisk)return;
-            using(Pace.Measure())AppStorage.WriteJson(journal,new Partial(p.Url,remote.Bytes,remote.Tag,[offset]));
+            if(saved==offset)return;
+            AppStorage.WriteJson(journal,new Partial(p.Url,remote.Bytes,remote.Tag,[offset]));
             saved=offset;
         }
         for(int attempt=0;offset<remote.Bytes;attempt++)
         {
-            Pace.Check(token);
-            Pace.RunIo(()=>Paths.OutsideGame(DirectoryPath),token);
+            Control.Check(token);
+            Paths.OutsideGame(DirectoryPath);
             if(!remote.Ranges)offset=0;
             if(offset==0 && File.Exists(part))
             {
                 if(AppStorage.Read<Partial>(journal)?.Url!=p.Url)throw new IOException("同名临时文件已变化。");
                 Paths.Regular(part);
-                Pace.RunIo(()=>File.Delete(part),token);
+                File.Delete(part);
                 initial=0;saved=-1;
             }
             try
             {
-                FileStream opened;
-                using(Pace.Measure())opened=new FileStream(part,offset==0?FileMode.CreateNew:FileMode.Open,offset==0?FileAccess.Write:FileAccess.ReadWrite,
+                using var file=new FileStream(part,offset==0?FileMode.CreateNew:FileMode.Open,offset==0?FileAccess.Write:FileAccess.ReadWrite,
                     FileShare.Read,BufferSize,FileOptions.SequentialScan);
-                using var file=opened;
-                Pace.Check(token);
+                Control.Check(token);
                 if(offset>file.Length)throw new InvalidDataException("续传文件大小已变化。");
                 if(offset>0)Paths.SingleLink(file);
                 file.Position=offset;
                 Journal();
-                Pace.Check(token);
+                Control.Check(token);
                 try
                 {
                     await Transfer(file,p,remote,offset,n=>{
@@ -172,7 +169,7 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
                         progress.Emit("download",p.FileName,offset,remote.Bytes,
                             (offset-initial)/Math.Max(.1,watch.Elapsed.TotalSeconds));
                     },token);
-                    Pace.RunIo(file.Flush,token);
+                    file.Flush();
                     if(file.Length!=remote.Bytes)throw new InvalidDataException("下载长度校验失败。");
                 }
                 finally{Journal();}
@@ -183,7 +180,7 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
                 remote=remote with{Ranges=false};
                 offset=0;
             }
-            catch(Exception e) when(!token.IsCancellationRequested && !Pace.SlowDisk && attempt<2
+            catch(Exception e) when(!token.IsCancellationRequested && attempt<2
                 && e is HttpRequestException or EndOfStreamException or OperationCanceledException)
             {
                 await Task.Delay(1200*(attempt+1),token);
@@ -191,23 +188,22 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
             catch(OperationCanceledException e) when(!token.IsCancellationRequested)
             { throw new HttpRequestException("下载连接超时，可稍后重试续传。",e); }
         }
-        Pace.Check(token);
+        Control.Check(token);
         PackageLease lease;
         try {lease=await Inspect(p,part,false,keep,Check,token);}
-        catch(InvalidDataException) when(!Pace.SlowDisk)
+        catch(InvalidDataException)
         {
-            Pace.RunIo(()=>File.Delete(part),token);
-            Pace.RunIo(()=>File.Delete(journal),token);
+            File.Delete(part);
+            File.Delete(journal);
             throw;
         }
         try
         {
-            // Once the verified package is renamed, finish its receipt even if
-            // cancellation arrives. A storage stall still preempts later writes.
+            // Finish the receipt once the verified package has been renamed.
             token.ThrowIfCancellationRequested();
-            Pace.RunIo(()=>File.Move(part,path),default);
-            Pace.RunIo(()=>AppStorage.WriteJson(path+".receipt",new Receipt(p.Url,lease.File.Bytes,lease.File.Sha256,!keep)),default);
-            Pace.RunIo(()=>File.Delete(journal),default);
+            File.Move(part,path);
+            AppStorage.WriteJson(path+".receipt",new Receipt(p.Url,lease.File.Bytes,lease.File.Sha256,!keep));
+            File.Delete(journal);
             return lease with {File=lease.File with{Path=path}};
         }
         catch{lease.Dispose();throw;}
@@ -216,7 +212,7 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
     internal async Task Transfer(Stream output,Package p,RemoteInfo remote,long start,Action<int> advance,CancellationToken token)
     {
         Validate(p);
-        Pace.Check(token);
+        Control.Check(token);
         using var request=new HttpRequestMessage(HttpMethod.Get,p.Url);
         if(remote.Ranges)
         {
@@ -242,14 +238,13 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
         {
             for(long pos=start;pos<remote.Bytes;)
             {
-                Pace.Check(token);
+                Control.Check(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(45));
                 int n=await input.ReadAsync(buffer.AsMemory(0,(int)Math.Min(remote.Bytes-pos,BufferSize)),timeout.Token);
                 timeout.CancelAfter(Timeout.Infinite);
                 if(n==0)throw new EndOfStreamException("连接提前中断。");
-                Pace.Take(n,token);
-                using(Pace.Measure())output.Write(buffer,0,n);
-                Pace.Check(token);
+                Control.Check(token);
+                output.Write(buffer,0,n);
                 pos+=n;
                 advance(n);
             }
@@ -266,7 +261,6 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
 
     public void RemoveTemporary(PackageFile file)
     {
-        if(Pace.SlowDisk)throw new SlowStorageException();
         string path = FileAt(file.Package);
         if (!Format.Names.Equals(file.Path, path)) return;
         var stamp = AppStorage.Read<Receipt>(path + ".receipt");
@@ -274,9 +268,8 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
         if (!File.Exists(path)) return;
         Paths.OutsideGame(DirectoryPath);
         Paths.Regular(path);
-        using(Pace.Measure())File.Delete(path);
-        if(Pace.SlowDisk)throw new SlowStorageException();
-        using(Pace.Measure())File.Delete(path + ".receipt");
+        File.Delete(path);
+        File.Delete(path + ".receipt");
     }
 
     public CacheItem[] List(Catalog catalog)
@@ -310,9 +303,9 @@ public sealed class Downloads(HttpClient http, string directory, WorkPace? pace=
         {
             var path = Paths.Under(DirectoryPath, entry.Name);
             Paths.Regular(path);
-            Pace.File(token);
-            Pace.RunIo(()=>File.Delete(path),token);
-            Pace.RunIo(()=>File.Delete(path + (entry.Incomplete ? ".json" : ".receipt")),token);
+            Control.Check(token);
+            File.Delete(path);
+            File.Delete(path + (entry.Incomplete ? ".json" : ".receipt"));
         }
     }
 }

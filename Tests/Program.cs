@@ -239,36 +239,6 @@ s.Storage.Record(result);s.Storage.Record(stand);
 Check(s.Storage.History().Length==1 && s.Storage.History()[0].Targets.Length==1,"only one operation record");
 NoStage();
 await NetworkTests.Run(s,catalog,Check,RejectAsync);
-using(var stalledBox=new Sandbox())
-{
-    string before=Sandbox.Fingerprint(stalledBox.Client);
-    var pace=new WorkPace();
-    var dl=new Downloads(http,stalledBox.Cache,pace);
-    var request=new Request{Targets=[stalledBox.Target(Side.Client)],Version="2.9.3"};
-    var stalledPlan=await new Planner(catalog,dl).Preview(request,Silent,default);
-    var destination=stalledPlan.Sides.Single().Destination;
-    int extracts=0;
-    try
-    {
-        await new Updater(catalog,dl).Execute(stalledPlan,true,p=>{
-            if(p.Phase=="extract")
-            {
-                extracts++;
-                pace.RecordLatency(TimeSpan.FromSeconds(3));
-            }
-        },default);
-        throw new Exception("Expected slow storage to abort the install");
-    }
-    catch(IOException e) when(pace.SlowDisk)
-    {
-        var stage=Directory.EnumerateDirectories(Path.GetDirectoryName(destination)!,".gtnh-stage-*").Single();
-        Check(extracts==1 && Directory.EnumerateFiles(stage,"*",SearchOption.AllDirectories).Count()==1,
-            "stall aborts extraction after the first file");
-        Check(e.Message.Contains(stage) && !Directory.Exists(destination),
-            "stalled installation reports the retained stage without publishing or running bulk cleanup");
-        Check(before==Sandbox.Fingerprint(stalledBox.Client),"stall preserves mock source hashes and timestamps");
-    }
-}
 Console.WriteLine($"PASS {count} checks");
 
 internal sealed class RejectAll : HttpMessageHandler

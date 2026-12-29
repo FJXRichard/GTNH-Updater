@@ -13,12 +13,11 @@ public sealed class PackArchive : IDisposable
     public long Bytes { get; private set; }
     public int Count => files.Count;
     public IEnumerable<string> Names => files.Keys;
-    public static PackArchive Open(Stream source,Package expected,WorkPace pace,CancellationToken token)
+    public static PackArchive Open(Stream source,Package expected,UpdateControl control,CancellationToken token)
     {
-        pace.Check(token);
-        PackArchive archive;
-        using(pace.Measure())archive=new PackArchive(source,expected);
-        try { pace.Check(token);return archive; }
+        control.Check(token);
+        PackArchive archive=new PackArchive(source,expected);
+        try { control.Check(token);return archive; }
         catch { archive.Dispose();throw; }
     }
     public string? ReadConfig(string relative)
@@ -101,46 +100,42 @@ public sealed class PackArchive : IDisposable
     }
 
     // Null destination validates every entry without writing an unpacked copy.
-    public void Process(string? destination, Action<long, long>? progress, CancellationToken token,WorkPace? budget=null)
+    public void Process(string? destination, Action<long, long>? progress, CancellationToken token,UpdateControl? taskControl=null)
     {
-        var pace=budget??new();
-        var buffer = ArrayPool<byte>.Shared.Rent(WorkPace.BufferSize);
+        var control=taskControl??new();
+        var buffer = ArrayPool<byte>.Shared.Rent(UpdateControl.BufferSize);
         long current = 0;
         var created = new HashSet<string>(Format.Names);
         try
         {
             foreach (var (path, entry) in files)
             {
-                pace.File(token);
+                control.Check(token);
                 string? target = destination == null ? null : Paths.Under(destination, path);
                 if (target != null)
                 {
                     string parent=Path.GetDirectoryName(target)!;
-                    if(created.Add(parent))pace.RunIo(()=>Directory.CreateDirectory(parent),token);
+                    if(created.Add(parent))Directory.CreateDirectory(parent);
                 }
                 using var input = entry.Open();
-                FileStream? opened=null;
-                if(target!=null)
-                    using(pace.Measure())opened=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None,WorkPace.BufferSize);
-                using var output=opened;
+                using var output=target==null ? null : new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None,UpdateControl.BufferSize);
                 long length = 0;
                 uint crc = uint.MaxValue;
                 while(true)
                 {
-                    pace.Check(token);
-                    int n;
-                    using(pace.Measure()) n=input.Read(buffer,0,WorkPace.BufferSize);
+                    control.Check(token);
+                    int n=input.Read(buffer,0,UpdateControl.BufferSize);
                     if(n==0)break;
-                    pace.Take(n*(target==null?1L:2L),token);
+                    control.Check(token);
                     if ((length += n) > entry.Length) throw new InvalidDataException($"ZIP 内文件长度异常：{path}");
                     for (int i = 0; i < n; i++) crc = Table[(byte)(crc ^ buffer[i])] ^ (crc >> 8);
-                    using(pace.Measure()) output?.Write(buffer, 0, n);
+                    output?.Write(buffer, 0, n);
                     progress?.Invoke(current += n, Bytes);
                 }
-                if(output!=null)pace.RunIo(output.Flush,token);
+                if(output!=null)output.Flush();
                 if (length != entry.Length || ~crc != entry.Crc32) throw new InvalidDataException($"安装包 CRC 校验失败：{path}。请重新下载。");
             }
-            pace.Check(token);
+            control.Check(token);
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
@@ -153,25 +148,24 @@ public sealed class PackArchive : IDisposable
 
     public void Dispose() => zip.Dispose();
 
-    public static async Task<string> Digest(FileStream input, CancellationToken token, WorkPace pace,Action<long,long> progress)
+    public static async Task<string> Digest(FileStream input, CancellationToken token, UpdateControl control,Action<long,long> progress)
     {
         input.Position = 0;
         long length=input.Length;
         using var digest=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer=ArrayPool<byte>.Shared.Rent(WorkPace.BufferSize);
+        var buffer=ArrayPool<byte>.Shared.Rent(UpdateControl.BufferSize);
         try
         {
             while(true)
             {
-                pace.Check(token);
-                int read;
-                using(pace.Measure()) read=await input.ReadAsync(buffer.AsMemory(0,WorkPace.BufferSize),token);
+                control.Check(token);
+                int read=await input.ReadAsync(buffer.AsMemory(0,UpdateControl.BufferSize),token);
                 if(read==0)break;
-                pace.Take(read,token);
+                control.Check(token);
                 digest.AppendData(buffer,0,read);
                 progress(input.Position,length);
             }
-            pace.Check(token);
+            control.Check(token);
             input.Position=0;
             return Convert.ToHexString(digest.GetHashAndReset());
         }

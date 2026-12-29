@@ -33,58 +33,16 @@ internal static class MemoryChecks
         var cp=top.Resolve(Side.Client,JavaKind.Modern);
         Assert(!CatalogService.Trusted(cp with{Url=cp.Url.Replace("downloads.","other.")}),"unexpected host rejected");
         Assert(!CatalogService.Trusted(cp with{Side=Side.Server}),"wrong package type rejected");
-        Assert(WorkPace.Normalize(2048)==8&&new UserSettings().PaceMiB==8,"bounded default I/O policy");
         Assert(!new UserSettings().AutoScan,"automatic scanning disabled by default");
-        Assert(WorkPace.BufferSize==65536&&WorkPace.Cost(8,8*1024*1024,false,false)==1000,"64 KiB buffers and a shared 8 MiB/s budget");
-        Assert(WorkPace.Cost(4,0,true,false)>=25&&WorkPace.Cost(16,0,false,true)>=6,"tiny files and listings are paced");
-        var pace=new WorkPace();
-        pace.Pause(true);Assert(pace.Paused,"pause latch");
-        Reject(()=>pace.Check(new CancellationToken(true)),"cancellation wins over pause");
-        pace.Pause(false);pace.Check(default);Assert(!pace.Paused,"resume");
-        pace.RecordLatency(TimeSpan.FromSeconds(2.99));Assert(!pace.SlowDisk,"short sample below stop threshold");
-        pace.RecordLatency(TimeSpan.FromSeconds(3));Reject(()=>pace.Scan(default),"slow storage halts further operations");
-        var adaptive=new WorkPace(16);
-        adaptive.RecordLatency(TimeSpan.FromMilliseconds(499));
-        Assert(!adaptive.Throttled && adaptive.EffectiveMiB==16,"normal storage uses the selected budget");
-        adaptive.RecordLatency(TimeSpan.FromMilliseconds(500));
-        Assert(adaptive.Throttled && adaptive.EffectiveMiB==2 && !adaptive.SlowDisk,"first slow sample reduces the byte budget");
-        adaptive.RecordLatency(TimeSpan.FromMilliseconds(640));
-        adaptive.RecordLatency(TimeSpan.FromMilliseconds(730));
-        bool wrote=false;
-        Reject(()=>adaptive.RunIo(()=>wrote=true,default),"three slow samples in thirty seconds trip the storage guard");
-        Assert(!wrote && adaptive.SlowDisk,"no new write after repeated slow samples");
-        long At(double seconds)=>(long)(seconds*System.Diagnostics.Stopwatch.Frequency);
-        var isolated=new WorkPace(8);
-        void Good(double begin,int n,double spacing)
-        {
-            for(int i=0;i<n;i++)isolated.RecordLatency(TimeSpan.FromMilliseconds(2),At(begin+i*spacing));
-        }
-        isolated.RecordLatency(TimeSpan.FromMilliseconds(510),At(0));
-        Good(1,150,.1);
-        Assert(isolated.EffectiveMiB==2,"a burst of fast reads cannot immediately undo throttling");
-        Good(120,64,1);
-        Assert(isolated.EffectiveMiB==2,"idle time cannot recover throughput without enough healthy samples");
-        Good(184,64,.1);
-        Assert(isolated.EffectiveMiB==4,"one stable minute and 128 samples recover one step");
-        Good(191,160,.5);
-        Assert(isolated.EffectiveMiB==8&&!isolated.Throttled,"a second stable interval restores the selected limit");
-        isolated.RecordLatency(TimeSpan.FromMilliseconds(600),At(280));
-        Assert(isolated.EffectiveMiB==2&&!isolated.SlowDisk,"a new slow sample immediately restores protective pacing");
-        var sliding=new WorkPace();
-        foreach(int second in new[]{0,28,31,34})sliding.RecordLatency(TimeSpan.FromMilliseconds(500),At(second));
-        Assert(sliding.SlowDisk,"three slow samples across a former time window boundary still stop processing");
-        for(int i=0;i<300;i++)sliding.RecordLatency(TimeSpan.Zero,At(40+i));
-        Assert(sliding.SlowDisk,"a hard stop cannot auto-resume");
-        Assert(Downloads.CheckpointBytes==64L*1024*1024,"sparse journal checkpoints");
-        var now=DateTime.UtcNow;
-        foreach(var eventId in new[]{508,510,533})
-            Assert(StorageHealth.IsRecentSlowWrite(eventId,now.AddMinutes(-9),now,36,@"C:\Windows\system.db",[@"c:\app",@"D:\new"]),
-                "recent slow write on a relevant drive: "+eventId);
-        Assert(!StorageHealth.IsRecentSlowWrite(508,now.AddMinutes(-10),now,22,@"C:\test",[@"C:\app"]) &&
-               !StorageHealth.IsRecentSlowWrite(533,now,now,36,@"E:\test",[@"C:\app"]) &&
-               !StorageHealth.IsRecentSlowWrite(510,now,now,1,@"C:\test",[@"C:\app"]) &&
-               !StorageHealth.IsRecentSlowWrite(1002,now,now,40,@"C:\test",[@"C:\app"]),
-               "expired, unrelated, short or non-storage events do not block updates");
+        var previous=System.Text.Json.JsonSerializer.Deserialize<UserSettings>(
+            "{\"theme\":\"dark\",\"paceMiB\":4,\"autoScan\":true}",Format.Json)!;
+        Assert(previous.Theme=="dark" && previous.AutoScan &&
+            !System.Text.Json.JsonSerializer.Serialize(previous,Format.Json).Contains("paceMiB"),
+            "earlier preferences load without persisting the removed limit");
+        var control=new UpdateControl();
+        control.Pause(true);Assert(control.Paused,"pause latch");
+        Reject(()=>control.Check(new CancellationToken(true)),"cancellation wins over pause");
+        control.Pause(false);control.Check(default);Assert(!control.Paused,"resume");
         foreach(var example in new[]{"../escape","folder/../../world","x:stream","CON.txt","world."})
             Reject(()=>Paths.Relative(example),"blocked path "+example);
         var options=ConfigMerge.Vanilla("key_jump:9\nlang:zh_CN\nlastServer:ignore","lang:en_US\n",["keys"]);

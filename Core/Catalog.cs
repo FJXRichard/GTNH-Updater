@@ -122,7 +122,7 @@ public sealed class CatalogService(HttpClient http, AppStorage storage)
         return new(Parse(reader.ReadToEnd()), "内置清单", null, true, reason);
     }
 
-    public async Task<Catalog> Refresh(CancellationToken token,WorkPace? pace=null)
+    public async Task<Catalog> Refresh(CancellationToken token)
     {
         var errors = new List<string>();
         foreach (var endpoint in new[] { Official, Github })
@@ -141,16 +141,13 @@ public sealed class CatalogService(HttpClient http, AppStorage storage)
                 string? warning = null;
                 try
                 {
-                    pace??=new WorkPace();
-                    bool same=false;
-                    pace.RunIo(()=>same=File.Exists(storage.Catalog) && File.ReadAllText(storage.Catalog)==raw,token);
-                    if(!same)pace.RunIo(()=>AppStorage.Write(storage.Catalog,raw),token);
+                    token.ThrowIfCancellationRequested();
+                    if (!File.Exists(storage.Catalog) || File.ReadAllText(storage.Catalog)!=raw)
+                        AppStorage.Write(storage.Catalog,raw);
                 }
-                catch (SlowStorageException) { throw; }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { warning = "清单已更新，但未能写入本地缓存。"; }
                 return new(releases, endpoint == Official ? "GTNH 官网" : "官方 GitHub", DateTime.Now, false, warning);
             }
-            catch (SlowStorageException) { throw; }
             catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException or OperationCanceledException or JsonException)
             {
                 token.ThrowIfCancellationRequested();

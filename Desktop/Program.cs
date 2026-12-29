@@ -7,7 +7,6 @@ global using static Gtnh.Desktop.Ui;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -24,7 +23,6 @@ internal static class Program
         if(!unique){ Error("GTNH 更新器已经打开。");return 0; }
         try
         {
-            RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
             var app=new Application {ShutdownMode=ShutdownMode.OnMainWindowClose};
             app.Resources=new ResourceDictionary{Source=new Uri("/GTNH-Updater;component/Theme.xaml",UriKind.Relative)};
             using var http=CatalogService.CreateClient();
@@ -45,7 +43,6 @@ internal sealed partial class AppWindow : Window
     private readonly HttpClient http;
     private readonly CatalogService service;
     private readonly DispatcherTimer persist;
-    private readonly StorageGuard guard=new();
     private Task saving=Task.CompletedTask;
     private bool closingSave;
     private string detectedLibrary="";
@@ -145,7 +142,7 @@ internal sealed partial class AppWindow : Window
     private void Flush()
     {
         persist.Stop();
-        if(!dirty||guard.Held||running!=null)return;
+        if(!dirty||running!=null)return;
         if(!saving.IsCompleted){persist.Start();return;}
         settings=settings with{Saved=Both.Select(k=>targets[k] with{Destination="",BaselineZip="",LocalZip=""}).ToArray()};
         dirty=false;
@@ -153,18 +150,13 @@ internal sealed partial class AppWindow : Window
     }
     private async Task SaveSnapshot(UserSettings snapshot)
     {
-        var pace=new WorkPace();
         try
         {
-            await Task.Run(()=>{
-                guard.Check([storage.Home],pace,default);
-                pace.RunIo(()=>storage.Save(snapshot),default);
-            });
+            await Task.Run(()=>storage.Save(snapshot));
         }
         catch(Exception e)
         {
             dirty=true;
-            if(pace.SlowDisk)guard.Hold();
             if(!leaving && !Busy)
             {
                 transient="偏好未写入，当前选择在窗口内保留。"+Format.Error(e);
@@ -181,12 +173,6 @@ internal sealed partial class AppWindow : Window
         closingSave=false;
         Close();
     }
-    private string[] JobPaths()
-    {
-        return new[]{storage.Home,Cache,settings.ClientLibrary,settings.ServerLibrary,detectedLibrary}
-            .Concat(targets.Values.SelectMany(t=>new[]{t.Source,t.Destination,t.LocalZip,t.BaselineZip}))
-            .Where(path=>!string.IsNullOrWhiteSpace(path)).ToArray();
-    }
     private void OnClosing(object? sender,CancelEventArgs e)
     {
         if(running!=null)
@@ -199,7 +185,7 @@ internal sealed partial class AppWindow : Window
         if(closingSave){e.Cancel=true;return;}
         if(leaving){lifetime.Cancel();return;}
         leaving=true;lifetime.Cancel();persist.Stop();
-        if(!saving.IsCompleted || (dirty&&!guard.Held))
+        if(!saving.IsCompleted || dirty)
         {
             e.Cancel=true;closingSave=true;IsEnabled=false;
             _=CloseAfterSave();
@@ -241,12 +227,7 @@ internal sealed partial class AppWindow : Window
         try
         {
             var snapshot=settings with{Saved=targets.Values.ToArray()};
-            var paths=JobPaths();
-            var results=await Task.Run(()=>{
-                var pace=new WorkPace();
-                guard.Check(paths,pace,lifetime.Token);
-                return Launchers.Scan(snapshot,launcher,discover,lifetime.Token);
-            },lifetime.Token);
+            var results=await Task.Run(()=>Launchers.Scan(snapshot,launcher,discover,lifetime.Token),lifetime.Token);
             if(leaving)return;
             installs=results;
             if(discover)
@@ -273,18 +254,13 @@ internal sealed partial class AppWindow : Window
         checking=true;transient=null;Render(true);
         try
         {
-            var result=await Task.Run(async()=>{
-                var pace=new WorkPace();
-                guard.Check([storage.Home],pace,lifetime.Token);
-                return await service.Refresh(lifetime.Token,pace);
-            },lifetime.Token);
+            var result=await Task.Run(()=>service.Refresh(lifetime.Token),lifetime.Token);
             if(leaving)return;
             catalog=result;
             if(manual.Length>0&&!result.Releases.Any(r=>r.Version==manual))manual="";
         }
         catch(Exception e)
         {
-            if(e is SlowStorageException && !guard.Held)guard.Hold();
             if(!leaving)transient=Format.Error(e);
         }
         finally{checking=false;if(!leaving)Render(true);}

@@ -132,11 +132,10 @@ public static class Instances
     public static Installation[] Discover(IEnumerable<(Side Side, string Root)> roots, IEnumerable<Target> remembered,CancellationToken token=default)
     {
         var result = new Dictionary<string, Installation>(Format.Names);
-        var pace = new WorkPace();
         void Try(string folder, Side kind)
         {
             if (string.IsNullOrWhiteSpace(folder) || result.ContainsKey(folder)) return;
-            pace.Scan(token);
+            token.ThrowIfCancellationRequested();
             try
             {
                 var install = Inspect(folder, kind);

@@ -48,7 +48,7 @@ public static class Choices
     public static Choice[] For(Side side) => side == Side.Client ? Client : Server;
     public static string[] Recommended(Side side) => For(side).Where(c=>c.Recommended).Select(c=>c.Key).ToArray();
 
-    public static string[] Worlds(Installation source,WorkPace? pace=null,CancellationToken token=default)
+    public static string[] Worlds(Installation source,UpdateControl? control=null,CancellationToken token=default)
     {
         if (source.Side != Side.Client) return [];
         var saves = Path.Combine(source.Game, "saves");
@@ -57,7 +57,7 @@ public static class Choices
         var result = new List<string>();
         foreach (var dir in Directory.EnumerateDirectories(saves))
         {
-            pace?.Scan(token);
+            control?.Check(token);
             if (Format.Names.Equals(Path.GetFileName(dir), "NEI")) continue;
             Paths.Regular(dir);
             if (File.Exists(Path.Combine(dir, "level.dat")) || File.Exists(Path.Combine(dir, "level.dat_old")))
@@ -74,14 +74,14 @@ public static class Choices
             return false;
         return new[] {".cfg",".properties",".ini",".json",".conf"}.Contains(Path.GetExtension(relative), Format.Names);
     }
-    public static IEnumerable<string> Configs(Installation source, WorkPace? pace=null,CancellationToken token=default)
+    public static IEnumerable<string> Configs(Installation source, UpdateControl? control=null,CancellationToken token=default)
     {
         var root = Path.Combine(source.Game,"config");
         var dirs = new Stack<string>();
         dirs.Push(root);
         while (dirs.TryPop(out var current))
         {
-            pace?.Scan(token);
+            control?.Check(token);
             Paths.Regular(current);
             foreach (var child in Directory.EnumerateDirectories(current))
             {
@@ -90,7 +90,7 @@ public static class Choices
             }
             foreach (var file in Directory.EnumerateFiles(current))
             {
-                pace?.Scan(token);
+                control?.Check(token);
                 var relative = Path.GetRelativePath(source.Game,file).Replace('\\','/');
                 if (IsConfig(relative) && new FileInfo(file).Length <= 4 * 1024 * 1024)
                 {
@@ -122,17 +122,16 @@ public static class ModInventory
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { return []; }
     }
-    public static ModChoice[] Read(string game,WorkPace? budget=null,CancellationToken token=default,string[]? only=null)
+    public static ModChoice[] Read(string game,UpdateControl? taskControl=null,CancellationToken token=default,string[]? only=null)
     {
-        var pace=budget??new();
+        var control=taskControl??new();
         var root = Path.Combine(game,"mods");
         Paths.Regular(root);
         var mods = Directory.EnumerateFiles(root,"*.jar").Where(path=>only==null||only.Contains(Path.GetFileName(path),Format.Names)).Select(path => {
-            pace.File(token);
+            control.Check(token);
             Paths.Regular(path);
             var name = Path.GetFileName(path);
-            string[] ids;
-            using(pace.Measure()) ids=Ids(path);
+            string[] ids=Ids(path);
             return new ModChoice(name, ids, Family(name), false);
         }).OrderBy(m => m.File, Format.Names).ToArray();
         var families = mods.GroupBy(m=>m.Family,Format.Names).Where(g=>g.Count()>1).Select(g=>g.Key).ToHashSet(Format.Names);

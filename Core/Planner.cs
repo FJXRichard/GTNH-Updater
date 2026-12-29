@@ -45,20 +45,19 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
 
     public async Task<Plan> Preview(Request request, Action<ProgressInfo> report, CancellationToken token)
     {
-        var pace=downloads.Pace;
-        pace.Check(token);
+        var control=downloads.Control;
+        control.Check(token);
         Validate(request.Targets);
         var sources = request.Targets.Select(t => {
-            Installation source;
-            using(pace.Measure())source=Instances.Inspect(t.Source,t.Side);
-            pace.Check(token);
+            Installation source=Instances.Inspect(t.Source,t.Side);
+            control.Check(token);
             return source;
         }).ToArray();
         var (release, packs) = Resolve(request with { Targets = request.Targets.Select((t,i) =>
             t.Java==JavaKind.Auto?t with{Java=sources[i].Java}:t).ToArray() }, true);
         var destinations = request.Targets.Select((t,i) => string.IsNullOrWhiteSpace(t.Destination)
             ? Paths.Suggest(sources[i], release.Version,t.Side==Side.Client?clientLibrary:serverLibrary) : Paths.Full(t.Destination)).ToArray();
-        pace.RunIo(()=>ValidateOutputs(sources,destinations,downloads.DirectoryPath),token);
+        ValidateOutputs(sources,destinations,downloads.DirectoryPath);
         var sides = new List<SidePlan>();
         for (int i = 0; i < sources.Length; i++)
         {
@@ -83,7 +82,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
                 if (sources.Any(src=>Paths.Inside(baselineFile,src.Root))) throw new InvalidDataException("请从实例外选择旧版官方 ZIP。");
                 Paths.Regular(baselineFile);
                 using var baselineStream = File.OpenRead(baselineFile);
-                using var archive = PackArchive.Open(baselineStream,new(p.Side,input.Java,input.Version,""),pace,token);
+                using var archive = PackArchive.Open(baselineStream,new(p.Side,input.Java,input.Version,""),control,token);
                 notes.Add("已核对旧版官方 ZIP。配置合并时会跳过能确认的旧版默认值。");
             }
             if (t.Side == Side.Server && !Has(t,"world")) notes.Add("未选择服务器世界。首次启动时将创建新世界。");
@@ -97,7 +96,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
                 if (sources.Any(src => Paths.Inside(file,src.Root))) throw new InvalidDataException("请在实例之外选择官方 ZIP。");
                 Paths.Regular(file);
                 using var stream = File.OpenRead(file);
-                using var zip = PackArchive.Open(stream,p,pace,token);
+                using var zip = PackArchive.Open(stream,p,control,token);
                 size = stream.Length;
             }
             else if (local) size = new FileInfo(Path.Combine(downloads.DirectoryPath,p.FileName)).Length;
@@ -112,7 +111,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
                 }
             }
             report(new("preview","统计所选文件",t.Side));
-            var files = Collect(input,t,report,token,downloads.Pace);
+            var files = Collect(input,t,report,token,downloads.Control);
             if (Has(t,"worlds") && !files.Any(f=>f.Group=="worlds")) notes.Add("没有找到含 level.dat 的单人世界，未计入存档。");
             var totals = files.GroupBy(f=>f.Group).Select(g=>new GroupTotal(g.Key, Choices.For(t.Side).FirstOrDefault(c=>c.Key==g.Key)?.Title
                 ?? (g.Key == "mods" ? "额外模组" : "自选模组配置"),g.Count(),g.Sum(f=>f.Bytes))).ToArray();
@@ -134,7 +133,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
         }
     }
 
-    internal static TransferFile[] Collect(Installation source, Target t, Action<ProgressInfo> report, CancellationToken token,WorkPace pace)
+    internal static TransferFile[] Collect(Installation source, Target t, Action<ProgressInfo> report, CancellationToken token,UpdateControl control)
     {
         var files = new Dictionary<string,TransferFile>(Format.Names);
         var root = source.Game;
@@ -142,20 +141,17 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
         var seen = new HashSet<string>(Format.Names);
         void Add(string key, string rel, FileAction action, bool required = false)
         {
-            pace.Scan(token);
+            control.Check(token);
             string path = Paths.Under(action == FileAction.Launcher ? source.Root : root, rel);
             if (!File.Exists(path))
             {
                 if (required) throw new FileNotFoundException($"找不到已选文件：{rel}");
                 return;
             }
-            using(pace.Measure())
-            {
-                Paths.Regular(path);
-                var info = new FileInfo(path);
-                files[rel] = new TransferFile(key,path,rel,action,info.Length,info.LastWriteTimeUtc.Ticks);
-            }
-            pace.Check(token);
+            Paths.Regular(path);
+            var info = new FileInfo(path);
+            files[rel] = new TransferFile(key,path,rel,action,info.Length,info.LastWriteTimeUtc.Ticks);
+            control.Check(token);
             if ((files.Count % 1000) == 0) report(new("preview",$"已统计 {files.Count:N0} 个文件",source.Side));
         }
 
@@ -175,7 +171,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             stack.Push(full);
             while (stack.TryPop(out var folder))
             {
-                pace.Scan(token);
+                control.Check(token);
                 Paths.Regular(folder);
                 if (!seen.Add(folder)) continue;
                 foreach (var child in Directory.EnumerateFileSystemEntries(folder))
@@ -213,7 +209,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
 
         if (Has(t,"worlds"))
         {
-            var worlds = Choices.Worlds(source,pace,token);
+            var worlds = Choices.Worlds(source,control,token);
             var selected = t.Worlds ?? worlds;
             foreach (var world in selected)
             {
@@ -245,7 +241,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
         }
         if (t.Configs.Length != 0)
         {
-            var valid = Choices.Configs(source,pace,token).ToHashSet(Format.Names);
+            var valid = Choices.Configs(source,control,token).ToHashSet(Format.Names);
             foreach (var relative in t.Configs)
             {
                 if (!valid.Contains(relative)) throw new InvalidDataException($"不能作为自选配置迁移：{relative}");
@@ -254,7 +250,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
         }
         if (t.Mods.Length != 0)
         {
-            var mods = ModInventory.Read(source.Game,pace,token,t.Mods);
+            var mods = ModInventory.Read(source.Game,control,token,t.Mods);
             var selected = new List<ModChoice>();
             foreach (var name in t.Mods)
             {

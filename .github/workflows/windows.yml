@@ -97,7 +97,7 @@ jobs:
           | 内存逻辑 | ${{ steps.memory.outcome }} |
           | 模拟下载、双端迁移、暂停取消、启动器参数 | ${{ steps.fixtures.outcome }} |
           | Windows x64 打包 | ${{ steps.publish.outcome }} |
-          | 新构建的窗口交互、主题和限速 | ${{ steps.desktop.outcome }} |
+          | 新构建的窗口交互和主题切换 | ${{ steps.desktop.outcome }} |
           | 发行文件与校验清单 | ${{ steps.package.outcome }} |
           | 已发布 EXE 的 SHA-256 和窗口操作（可选） | ${{ steps.binary.outcome }} |
 

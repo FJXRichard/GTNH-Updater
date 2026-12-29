@@ -41,18 +41,18 @@ function Invoke-UpdaterButton([string]$Label) {
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 300
 }
-function Confirm-UpdaterSettings([string]$Theme, [int]$Rate) {
+function Confirm-UpdaterSettings([string]$Theme) {
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 200
         if (Test-Path -LiteralPath $settingsFile) {
             $settings = Get-Content -Encoding UTF8 -Raw -LiteralPath $settingsFile | ConvertFrom-Json
-            if ($settings.theme -eq $Theme -and $settings.paceMiB -eq $Rate -and !$settings.autoScan) {
-                Write-Output "PASS saved $Theme theme, $Rate MiB/s and no automatic scan"
+            if ($settings.theme -eq $Theme -and !$settings.autoScan) {
+                Write-Output "PASS saved $Theme theme and no automatic scan"
                 return
             }
         }
     }
-    throw "Settings did not persist: $Theme, $Rate"
+    throw "Settings did not persist: $Theme"
 }
 
 $app = Start-Process -FilePath $exe -PassThru
@@ -79,11 +79,9 @@ try {
     Invoke-UpdaterButton '设置'
     $null = Find-UpdaterButton '选择程序'
     Invoke-UpdaterButton '暗色'
-    Invoke-UpdaterButton '4 MiB/s'
-    Confirm-UpdaterSettings 'dark' 4
+    Confirm-UpdaterSettings 'dark'
     Invoke-UpdaterButton '亮色'
-    Invoke-UpdaterButton '8 MiB/s'
-    Confirm-UpdaterSettings 'light' 8
+    Confirm-UpdaterSettings 'light'
     Invoke-UpdaterButton '整合包更新'
     $null = Find-UpdaterButton '预览更新'
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {

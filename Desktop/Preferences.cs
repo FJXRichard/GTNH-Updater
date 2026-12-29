@@ -26,14 +26,8 @@ internal sealed partial class AppWindow
                 Row(saved.Length>0?Btn("还原",()=>SetLibrary(side,true),null,"muted"):null,
                     Btn("选择",()=>SetLibrary(side,false),"folder")));
         }).ToArray());
-        var limits=Row();
-        foreach(var rate in new[]{4,8,16})
-            limits.Children.Add(Btn(rate+" MiB/s",()=>{
-                settings=settings with{PaceMiB=rate};Changed();Render(true);
-            },null,rate==settings.PaceMiB?"active":"plain"));
         string path=Cache;
-        var store=Group(Detail("工作限速","下载与磁盘操作共用预算，按顺序处理",limits),
-            Detail("安装包目录",path,Row(Btn("打开",()=>{Paths.OutsideGame(path);Directory.CreateDirectory(path);OpenFolder(path);},"folder","muted"),
+        var store=Group(Detail("安装包目录",path,Row(Btn("打开",()=>{Paths.OutsideGame(path);Directory.CreateDirectory(path);OpenFolder(path);},"folder","muted"),
                 Btn("更改",()=>SetCache(false)),settings.Cache!=""?Btn("还原",()=>SetCache(true),null,"muted"):null)),
             Detail("临时下载","仅清理程序标记的临时文件。主动下载及手选文件继续保留。",Btn("检查",CheckCache,"drive")));
         var note=profile?"按实例启动要求新客户端位于启动器实际使用的实例库下。":"可连接 Prism、MultiMC、PolyMC 或其他 EXE。其他启动器仅支持打开程序。";
@@ -100,9 +94,9 @@ internal sealed partial class AppWindow
     private async void CheckCache()
     {
         var path=Cache;
-        var files=await RunJob("检查缓存",(pace,_,ct)=>{
-            CacheItem[] items=[];
-            pace.RunIo(()=>items=new Downloads(http,path,pace).List(catalog),ct);
+        var files=await RunJob("检查缓存",(control,_,ct)=>{
+            control.Check(ct);
+            var items=new Downloads(http,path,control).List(catalog);
             return Task.FromResult(items);
         },View.Settings);
         if(files==null||leaving)return;
@@ -111,8 +105,8 @@ internal sealed partial class AppWindow
         if(scratch.Length==0){MessageBox.Show(this,msg,"安装包目录",MessageBoxButton.OK,MessageBoxImage.Information);return;}
         if(Ask(this,msg+"\n\n确认清理这些临时文件？未完成的下载会失去续传进度。"))
         {
-            var ok=await RunJob("清理临时下载",(pace,_,ct)=>{
-                new Downloads(http,path,pace).ClearTemporary(catalog,ct);
+            var ok=await RunJob("清理临时下载",(control,_,ct)=>{
+                new Downloads(http,path,control).ClearTemporary(catalog,ct);
                 return Task.FromResult("已清理下载临时文件。");
             },View.Settings);
             if(ok!=null&&!leaving){transient=ok;Render(true);}
@@ -180,12 +174,12 @@ internal sealed partial class AppWindow
     {
         var k=editing;var t=targets[k];
         var title=type=="worlds"?"选择单人世界":type=="mods"?"选择额外模组":"选择模组配置";
-        SourceDetails? loaded=await RunJob("读取可选项目", (pace,_,ct)=>{
+        SourceDetails? loaded=await RunJob("读取可选项目", (control,_,ct)=>{
             var original=Instances.Inspect(t.Source,k);
             var result=type switch {
-                "worlds"=>new SourceDetails(Choices.Worlds(original,pace,ct),[],[]),
-                "configs"=>new SourceDetails([],Choices.Configs(original,pace,ct).Order(Format.Names).ToArray(),[]),
-                _=>new SourceDetails([],[],ModInventory.Read(original.Game,pace,ct))
+                "worlds"=>new SourceDetails(Choices.Worlds(original,control,ct),[],[]),
+                "configs"=>new SourceDetails([],Choices.Configs(original,control,ct).Order(Format.Names).ToArray(),[]),
+                _=>new SourceDetails([],[],ModInventory.Read(original.Game,control,ct))
             };
             return Task.FromResult(result);
         },View.Options);

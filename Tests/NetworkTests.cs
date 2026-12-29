@@ -50,10 +50,10 @@ internal static class NetworkTests
         var fallback=await new CatalogService(gh,new AppStorage(Path.Combine(s.Root,"catalog"))).Refresh(default);
         check(!fallback.Offline && fallback.Source.Contains("GitHub") && fallback.Releases[0].Version=="2.9.3","official GitHub fallback includes only valid stable releases");
     }
-    // Exercise the real transfer loop without a network request or a slow disk.
+    // Exercise the real transfer loop without a network request.
     private static async Task VerifyInFlightControls(Package package,string cache,Action<bool,string> check)
     {
-        int chunk=WorkPace.BufferSize;
+        int chunk=UpdateControl.BufferSize;
         byte[] data=new byte[2*chunk+7];
         new Random(17).NextBytes(data);
         using var http=new HttpClient(new ArchiveHandler(data));
@@ -67,7 +67,7 @@ internal static class NetworkTests
             var worker=Task.Run(()=>d.Transfer(bytes,package,remote,0,n=>{
                 if(bytes.Length==chunk)
                 {
-                    d.Pace.Pause(true);
+                    d.Control.Pause(true);
                     paused.TrySetResult();
                 }
             },cts.Token));
@@ -75,7 +75,7 @@ internal static class NetworkTests
             {
                 await paused.Task.WaitAsync(cts.Token);
                 await Task.Delay(120,cts.Token);
-                check(d.Pace.Paused && !worker.IsCompleted && bytes.Length==chunk,
+                check(d.Control.Paused && !worker.IsCompleted && bytes.Length==chunk,
                     $"in-flight pause stops after one buffer before {(cancel?"cancellation":"resume")}");
                 if(cancel)
                 {
@@ -88,7 +88,7 @@ internal static class NetworkTests
                 }
                 else
                 {
-                    d.Pace.Pause(false);
+                    d.Control.Pause(false);
                     await worker.WaitAsync(cts.Token);
                     check(bytes.ToArray().SequenceEqual(data),"resuming writes every remaining byte exactly once");
                 }
@@ -96,48 +96,8 @@ internal static class NetworkTests
             finally
             {
                 cts.Cancel();
-                d.Pace.Pause(false);
+                d.Control.Pause(false);
             }
-        }
-        // Block only on an in-memory latch. The progress thread has to spot
-        // the ongoing wait before the worker is allowed to return.
-        var delayed=new WorkPace();
-        using(var gate=new ManualResetEventSlim(false))
-        {
-            var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            bool nextWrite=false;
-            var blocked=Task.Run(()=>{
-                delayed.RunIo(()=>{
-                    started.TrySetResult();
-                    if(!gate.Wait(TimeSpan.FromSeconds(15)))throw new TimeoutException("missing test release");
-                },default);
-                nextWrite=true;
-            });
-            bool observed;
-            try
-            {
-                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                await Task.Delay(3200);
-                observed=delayed.SlowDisk && !blocked.IsCompleted;
-            }
-            finally { gate.Set(); }
-            try { await blocked.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("Expected a storage stop"); }
-            catch(SlowStorageException)
-            {
-                check(observed,"progress observer detects a blocked operation before it returns");
-                check(!nextWrite,"no further write after the outstanding call completes");
-            }
-        }
-        var stalled=new Downloads(http,cache);
-        using var output=new MemoryStream();
-        try
-        {
-            await stalled.Transfer(output,package,remote,0,_=>stalled.Pace.RecordLatency(TimeSpan.FromSeconds(3)),default);
-            throw new Exception("Expected simulated storage stall to stop transfer");
-        }
-        catch(SlowStorageException)
-        {
-            check(output.Length==chunk && stalled.Pace.SlowDisk,"synthetic three-second latency blocks the next write");
         }
     }
     private sealed class ArchiveHandler(byte[] data) : HttpMessageHandler

@@ -5,22 +5,21 @@ namespace Gtnh.Desktop;
 internal sealed partial class AppWindow
 {
     private CancellationTokenSource? running;
-    private WorkPace? budget;
+    private UpdateControl? taskControl;
     private ProgressInfo? latest;
     private string workTitle="";
     private TextBlock? phase,description,metrics,percent;
     private Border? progressFill;
     private Button? pauseTask,cancelTask;
 
-    private async Task<T?> RunJob<T>(string title,Func<WorkPace,Action<ProgressInfo>,CancellationToken,Task<T>> action,
+    private async Task<T?> RunJob<T>(string title,Func<UpdateControl,Action<ProgressInfo>,CancellationToken,Task<T>> action,
         View back,string? kind=null,string version="") where T:class
     {
         if(Busy||leaving)return null;
         persist.Stop();
-        var paths=JobPaths();
         using var tokenSource=new CancellationTokenSource();
-        var pace=new WorkPace(settings.PaceMiB);
-        running=tokenSource;budget=pace;workTitle=title;
+        var control=new UpdateControl();
+        running=tokenSource;taskControl=control;workTitle=title;
         latest=null;transient=null;current=View.Working;Render(false);
         var clock=new DispatcherTimer(DispatcherPriority.Background,Dispatcher){Interval=TimeSpan.FromMilliseconds(300)};
         clock.Tick+=(_,_)=>PaintProgress();clock.Start();
@@ -28,37 +27,28 @@ internal sealed partial class AppWindow
         try
         {
             await saving.WaitAsync(tokenSource.Token);
-            result=await Task.Run(async()=>{
-                guard.Check(paths,pace,tokenSource.Token);
-                return await action(pace,p=>Volatile.Write(ref latest,p),tokenSource.Token);
-            },tokenSource.Token);
+            result=await Task.Run(()=>action(control,p=>Volatile.Write(ref latest,p),tokenSource.Token),tokenSource.Token);
         }
         catch(Exception ex){error=ex;}
-        if(pace.SlowDisk)guard.Hold();
         current=back;
         if(kind!=null)
         {
             last=result as HistoryEntry??new HistoryEntry(DateTime.Now,kind,error is OperationCanceledException?"cancelled":"failed",
                 version,[],error==null?"任务未完成。":Format.Error(error));
-            if(!guard.Held && !pace.SlowDisk)
+            var entry=last;
+            Volatile.Write(ref latest,new ProgressInfo("finalize","保存最近一次任务",Fraction:1));
+            control.Pause(false);
+            PaintProgress();
+            try{await Task.Run(()=>storage.Record(entry));}
+            catch(Exception e)
             {
-                var entry=last;
-                Volatile.Write(ref latest,new ProgressInfo("finalize","保存最近一次任务",Fraction:1));
-                pace.Pause(false);
-                PaintProgress();
-                try{await Task.Run(()=>pace.RunIo(()=>storage.Record(entry),default));}
-                catch(Exception e)
-                {
-                    if(pace.SlowDisk)guard.Hold();
-                    last=entry with{Message=entry.Message+"\n最近一次任务未能写入磁盘。"+Format.Error(e)};
-                }
+                last=entry with{Message=entry.Message+"\n最近一次任务未能写入磁盘。"+Format.Error(e)};
             }
-            else last=last with{Message=last.Message+"\n已暂停额外写入。本次结果仅在窗口内显示。"};
             current=View.Done;
         }
-        clock.Stop();running=null;budget=null;latest=null;
+        clock.Stop();running=null;taskControl=null;latest=null;
         pauseTask=cancelTask=null;phase=description=metrics=percent=null;progressFill=null;
-        if(dirty&&!guard.Held)persist.Start();
+        if(dirty)persist.Start();
         if(leaving){Close();return null;}
         if(kind==null)
         {
@@ -74,47 +64,45 @@ internal sealed partial class AppWindow
         phase=Text("准备中…",16,null,true);
         percent=Text("0%",16,null,true);
         description=Text("正在检查任务参数",13,"Muted",false,true);
-        metrics=Small("单连接 · 顺序处理 · "+settings.PaceMiB+" MiB/s");
+        metrics=Small("");
         progressFill=Block(null,"Green",4,0,0,false).HeightOf(7);
         progressFill.HorizontalAlignment=HorizontalAlignment.Left;progressFill.Width=0;
         var track=Block(progressFill,"Line",4,0,0,false).HeightOf(7).Margin(0,18,0,13);
         pauseTask=Btn("暂停",()=>{
-            if(budget==null)return;
-            budget.Pause(!budget.Paused);PaintProgress();
+            if(taskControl==null)return;
+            taskControl.Pause(!taskControl.Paused);PaintProgress();
         });
         cancelTask=Btn("取消任务",CancelTask).Margin(9);
         Foot(Small("更新期间请保持所选游戏或服务器关闭。"),pauseTask,cancelTask);
         var box=Block(Stack(LineUp(null,phase,percent),track,description,metrics.Margin(0,14)),"Card",14,22,22);
-        return Stack(Heading(workTitle),box.Margin(0,22),Small("使用小块读写，优先减少对电脑上其他程序的影响。").Margin(2,12));
+        return Stack(Heading(workTitle),box.Margin(0,22),Small("可以随时暂停或取消，保存新实例时请等待完成。").Margin(2,12));
     }
     private void CancelTask()
     {
-        running?.Cancel();budget?.Pause(false);
+        running?.Cancel();taskControl?.Pause(false);
         PaintProgress();
     }
     private void PaintProgress()
     {
-        if(running==null||budget==null||phase==null||progressFill==null||pauseTask==null||cancelTask==null)return;
+        if(running==null||taskControl==null||phase==null||progressFill==null||pauseTask==null||cancelTask==null)return;
         var p=Volatile.Read(ref latest);
         bool stop=running.IsCancellationRequested;
-        bool paused=budget.Paused;
-        bool stalled=budget.SlowDisk;
-        bool final=stalled||p?.Phase is "done" or "finalize";
+        bool paused=taskControl.Paused;
+        bool final=p?.Phase is "done" or "finalize";
         pauseTask.IsEnabled=!stop&&!final;cancelTask.IsEnabled=!stop&&!final;
         pauseTask.Content=paused?"继续":"暂停";
         var stage=p?.Phase switch {
             "preview"=>"统计所选内容","preflight"=>"复核源文件","download"=>"下载官方安装包","verify"=>"校验安装包",
             "extract"=>"展开并校验","migrate"=>"复制与合并","finalize"=>"最终核对","done"=>"完成",_=>"准备中"
         };
-        phase.Text=stalled?"磁盘响应异常，正在停止…":stop?"正在安全停止…":paused?"已暂停":(p?.Side is Side k?Format.SideName(k)+" · ":"")+stage;
-        description!.Text=stalled?"等待 Windows 返回当前操作，不会继续批量写入或清理。":
-            stop?"等待当前文件关闭并清理本次暂存目录。":p?.Text??"正在读取必要信息…";
+        phase.Text=stop?"正在安全停止…":paused?"已暂停":(p?.Side is Side k?Format.SideName(k)+" · ":"")+stage;
+        description!.Text=stop?"等待当前文件关闭并清理本次暂存目录。":p?.Text??"正在读取必要信息…";
         double fraction=Math.Clamp(p?.Fraction??0,0,1);
         percent!.Text=fraction>0?fraction.ToString("P0"):"";
         progressFill.Width=fraction*((progressFill.Parent as FrameworkElement)?.ActualWidth??0);
         var numbers=p is{Total:>0}?Format.Bytes(p.Current)+" / "+Format.Bytes(p.Total)+"    ":"";
         var speed=p is{Rate:>0}?Format.Bytes((long)p.Rate)+"/s    ":"";
-        metrics!.Text=numbers+speed+(budget.Throttled?"存储延迟升高，已降速至 ":"工作限速 ")+budget.EffectiveMiB+" MiB/s";
+        metrics!.Text=(numbers+speed).TrimEnd();
     }
 
     private void DownloadPrompt()
@@ -125,8 +113,8 @@ internal sealed partial class AppWindow
         var request=new Request{Version=release.Version,Targets=Selected().Select(t=>new Target{Side=t.Side,Java=Java(t.Side)}).ToArray()};
         var names=request.Targets.Select(t=>release.Resolve(t.Side,t.Java).FileName);
         if(!Ask(this,"只下载以下官方安装包？\n\n"+string.Join("\n",names)+"\n\n保存到 "+Cache+"\n下载完成后保留 ZIP，不安装或迁移。"))return;
-        _ = RunJob("仅下载安装包",(pace,report,ct)=>{
-            var engine=new Updater(catalog,new Downloads(http,Cache,pace));
+        _ = RunJob("仅下载安装包",(control,report,ct)=>{
+            var engine=new Updater(catalog,new Downloads(http,Cache,control));
             return engine.DownloadOnly(request,report,ct);
         },View.Home,"download",release.Version);
     }
@@ -140,8 +128,8 @@ internal sealed partial class AppWindow
         }
         var request=new Request{Version=Chosen.Version,Targets=selection};
         string client=Library(Side.Client),server=Library(Side.Server);
-        var result=await RunJob("预览更新",(pace,report,ct)=>{
-            var planner=new Planner(catalog,new Downloads(http,Cache,pace),client,server);
+        var result=await RunJob("预览更新",(control,report,ct)=>{
+            var planner=new Planner(catalog,new Downloads(http,Cache,control),client,server);
             return planner.Preview(request,report,ct);
         },View.Home);
         if(result==null||leaving)return;
@@ -153,8 +141,8 @@ internal sealed partial class AppWindow
         if(plan==null||!acknowledged||Busy||plan.Busy)return;
         var approved=plan;
         plan=null;
-        var result=await RunJob("更新 GTNH "+approved.Version,(pace,report,token)=>{
-            var engine=new Updater(catalog,new Downloads(http,Cache,pace));
+        var result=await RunJob("更新 GTNH "+approved.Version,(control,report,token)=>{
+            var engine=new Updater(catalog,new Downloads(http,Cache,control));
             return engine.Execute(approved,true,report,token);
         },View.Home,"update",approved.Version);
         if(result==null||leaving)return;

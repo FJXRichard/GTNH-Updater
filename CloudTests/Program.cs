@@ -19,8 +19,6 @@ void Check(bool condition, string label)
     if(!condition) throw new InvalidDataException("FAIL " + label);
     Console.WriteLine($"OK {++count}. {label}");
 }
-// A complete pair can take over an hour when running at the protective 2 MiB/s
-// ceiling. This outer deadline applies only to the disposable runner.
 using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(115));
 using var box = new Sandbox();
 using var http = CatalogService.CreateClient();
@@ -34,15 +32,8 @@ var targets = box.Both().Targets.Select(t => t with {
     LocalZip = "", Java = java, Worlds = t.Side == Side.Client ? ["测试世界"] : null
 }).ToArray();
 string last = "";
-int reportedLimit=0;
 void Report(ProgressInfo p)
 {
-    var current=downloads.Pace.EffectiveMiB;
-    if(current!=reportedLimit)
-    {
-        Console.WriteLine($"I/O budget {current} MiB/s during {p.Side} {p.Phase}");
-        reportedLimit=current;
-    }
     var phase = $"{p.Side} {p.Phase}" + (p.Total>0 ? $" {p.Current*10/p.Total*10}%" : "");
     if(last!=phase) Console.WriteLine(last=phase);
 }
