@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -26,17 +25,10 @@ public static class Instances
         var path = Path.Combine(game, "server.properties");
         if (!File.Exists(path)) return "world";
         Paths.Regular(path);
-        // server.properties uses java.util.Properties escape rules, including UTF-16 \uXXXX.
-        string? value = null;
-        foreach (var line in File.ReadLines(path, Encoding.Latin1))
-        {
-            var m = Regex.Match(line, @"^\s*level-name(?:\s*[:=]\s*|\s+)(.*)$");
-            if (m.Success) value = m.Groups[1].Value;
-        }
-        if (string.IsNullOrWhiteSpace(value)) return "world";
-        value = Regex.Replace(value, @"\\(?:u([a-fA-F0-9]{4})|(.))", m =>
-            m.Groups[1].Success ? ((char)int.Parse(m.Groups[1].Value, NumberStyles.HexNumber)).ToString() :
-                m.Groups[2].Value switch { "n" => "\n", "r" => "\r", "t" => "\t", "f" => "\f", var s => s });
+        var value = ServerProperties.World(File.ReadAllText(path,Encoding.Latin1));
+        if (value == null) return "world";
+        if (string.IsNullOrWhiteSpace(value))
+            throw new InvalidDataException("server.properties 的 level-name 为空，无法确定世界目录。");
         var name = Paths.Relative(value);
         string[] protectedNames = ["config","mods","scripts","libraries","logs","serverutilities","backups",".minecraft","saves","journeymap","resourcepacks"];
         if (protectedNames.Contains(name.Split('/')[0], Format.Names)) throw new InvalidDataException("世界名与整合包保留目录冲突，请核对 level-name。");
@@ -87,7 +79,7 @@ public static class Instances
         Paths.Regular(versionPath);
         Paths.Regular(Path.Combine(game, "mods"));
         var version = VersionFromText(File.ReadAllText(versionPath));
-        if (!Regex.IsMatch(version, "^" + CatalogService.VersionPattern + "$", RegexOptions.IgnoreCase))
+        if (string.IsNullOrWhiteSpace(version))
         {
             var changelog = Directory.EnumerateFiles(game, "changelog*to*.md")
                 .OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
@@ -97,8 +89,10 @@ public static class Instances
         var cfg = Path.Combine(root, "instance.cfg");
         var name = side == Side.Client ? Setting(cfg, "name") : "";
         if (name.Length == 0) name = Path.GetFileName(root);
-        var modern = side == Side.Client ? Directory.Exists(Path.Combine(root, "patches"))
-            || (game==root && Directory.EnumerateFiles(Path.Combine(game,"mods"),"lwjgl3ify*.jar").Any())
+        var patches=Path.Combine(root,"patches");
+        if (side==Side.Client && Directory.Exists(patches)) Paths.Regular(patches);
+        var modern = side == Side.Client ? (Directory.Exists(patches) && Directory.EnumerateFiles(patches,"*lwjgl3*.json").Any())
+            || Directory.EnumerateFiles(Path.Combine(game,"mods"),"lwjgl3ify*.jar").Any()
             || File.Exists(Path.Combine(root, "mmc-pack.json")) && File.ReadAllText(Path.Combine(root, "mmc-pack.json")).Contains("lwjgl3", StringComparison.OrdinalIgnoreCase)
             : File.Exists(Path.Combine(root, "java9args.txt")) || File.Exists(Path.Combine(root, "lwjgl3ify-forgePatches.jar"));
         var last = File.GetLastWriteTime(Path.Combine(game, "logs", "latest.log"));

@@ -100,14 +100,17 @@ internal sealed partial class AppWindow
             return Task.FromResult(items);
         },View.Settings);
         if(files==null||leaving)return;
-        var scratch=files.Where(f=>f.Temporary).ToArray();
+        var selected=targets.Values.SelectMany(t=>new[]{t.LocalZip,t.BaselineZip})
+            .Where(p=>p.Length>0).ToHashSet(Format.Names);
+        var scratch=files.Where(f=>f.Temporary&&!selected.Contains(Path.Combine(path,f.Name))).ToArray();
         var msg=$"已管理 {files.Length} 个文件，共 {Format.Bytes(files.Sum(f=>f.Bytes))}。\n可清理的临时文件 {scratch.Length} 个，共 {Format.Bytes(scratch.Sum(f=>f.Bytes))}。";
         if(scratch.Length==0){MessageBox.Show(this,msg,"安装包目录",MessageBoxButton.OK,MessageBoxImage.Information);return;}
         if(Ask(this,msg+"\n\n确认清理这些临时文件？未完成的下载会失去续传进度。"))
         {
-            var ok=await RunJob("清理临时下载",(control,_,ct)=>{
-                new Downloads(http,path,control).ClearTemporary(catalog,ct);
-                return Task.FromResult("已清理下载临时文件。");
+            var ok=await RunJob("清理临时下载",async (control,_,ct)=>{
+                var deleted=await new Downloads(http,path,control).ClearTemporary(catalog,scratch,ct);
+                return deleted==scratch.Length?$"已清理 {deleted} 个临时文件。":
+                    $"已清理 {deleted} 个临时文件，另外 {scratch.Length-deleted} 个文件已变化或无法确认，未删除。";
             },View.Settings);
             if(ok!=null&&!leaving){transient=ok;Render(true);}
         }

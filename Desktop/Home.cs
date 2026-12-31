@@ -17,7 +17,8 @@ internal sealed partial class AppWindow
         version.IsEnabled=!checking;
         version.HorizontalAlignment=HorizontalAlignment.Left;
         var badge=r==null?"无匹配版本":!r.Stable?"测试版":catalog.Offline?"离线清单":manual.Length>0?"稳定版":"最新稳定版";
-        var status=Row(Text(r?.Version??"—",r?.Version.Length>7?25:37,"Ink",true),
+        var shown=r?.Version??(manual.Length==0?"—":manual);
+        var status=Row(Text(shown,shown.Length>7?25:37,"Ink",true),
             Chip(badge,catalog.Offline||r?.Stable!=true).Margin(13));
         var meta=Row(Small(r?.Date.Length>0?"发布于 "+r.Date.Replace('-','.'):"GT: New Horizons"),
             r?.Changelog!=null?Btn("更新日志",()=>Site(r.Changelog),"external","plain").Margin(5):null);
@@ -36,7 +37,9 @@ internal sealed partial class AppWindow
             hero,msg==null?null:Notice(msg,catalog.Warning!=null).Margin(0,12),
             LineUp(null,Text("更新对象",15,null,true),Row(Btn(scanning?"扫描中…":"扫描实例",()=>_ = Scan(),"scan","muted"),Small($"已选 {selected.Length} / 2"))).Margin(0,14,0,6),
             Group(SideRow(Side.Client,r),SideRow(Side.Server,r)),Section("迁移内容"),Group(editOptions),
-            r==null?Notice("所选版本缺少对应的 Java 包。请更改版本或选择自动匹配。",true).Margin(0,12):null);
+            r==null?Notice(manual.Length>0&&!catalog.Releases.Any(v=>v.Version==manual)
+                ?"当前清单中找不到手选的 "+manual+"。请重新检查更新，或点“手动选择版本”更改选择。"
+                :"所选版本缺少对应的 Java 包。请更改版本或选择自动匹配。",true).Margin(0,12):null);
     }
 
     private FrameworkElement SideRow(Side k,Release? r)
@@ -44,7 +47,8 @@ internal sealed partial class AppWindow
         var t=targets[k];var i=Found(k);
         var check=Check(t.Enabled,null,v=>{targets[k]=t with{Enabled=v};Changed();Render(true);})
             .Margin(15,0,3).Hint("更新"+Format.SideName(k));
-        var heading=Row(Text(Format.SideName(k),14,null,true),i==null?null:Small(k==Side.Client?"  ·  Prism / MultiMC":"  ·  独立服务端"),
+        var heading=Row(Text(Format.SideName(k),14,null,true),i==null?null:Small(k==Side.Server?"  ·  独立服务端":
+            Format.Names.Equals(i.Game,i.Root)?"  ·  独立游戏目录":"  ·  Prism / MultiMC"),
             i?.Busy==true?Chip("占用中",true).Margin(8):null);
         var folder=string.IsNullOrWhiteSpace(t.Source)?"选择本地"+Format.SideName(k)+"目录":t.Source;
         var versions=Row(Text(i?.Version??(t.Source.Length==0?"未选择":"请核对"),13,null,true),
@@ -118,8 +122,14 @@ internal sealed partial class AppWindow
             var beta=Check(Chosen?.Stable==false,Text("显示测试版",13));
             void Select(string value)
             {
-                if(value!=manual)foreach(var side in Both)targets[side]=targets[side] with{Destination="",LocalZip=""};
-                manual=value;w.Close();Render(true);
+                var before=Chosen?.Version;
+                manual=value;
+                if(before!=Chosen?.Version && targets.Values.Any(t=>t.Destination.Length>0||t.LocalZip.Length>0))
+                {
+                    foreach(var side in Both)targets[side]=targets[side] with{Destination="",LocalZip=""};
+                    transient="目标版本已切换，本次的输出目录和本地安装包已清空。";
+                }
+                w.Close();Render(true);
             }
             void Filter()
             {
@@ -233,7 +243,7 @@ internal sealed partial class AppWindow
                 }
                 else if(change.Destination.Length+change.LocalZip.Length+change.BaselineZip.Length>0)throw new IOException("请先选原实例，或清空本地安装包和新实例目录后使用“仅下载”。");
                 if(!Format.Names.Equals(t.Source,change.Source))change=change with{Configs=[],Mods=[],Worlds=null};
-                targets[k]=change;editing=k;Changed();w.Close();Render(true);
+                targets[k]=change;editing=k;InvalidatePreview();Changed();w.Close();Render(true);
             }
             return DialogLayout(header,body,DialogActions(w,"保存设置",Apply));
         });

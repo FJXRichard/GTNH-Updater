@@ -31,8 +31,9 @@ public sealed class CatalogService(HttpClient http, AppStorage storage)
     public const string Github = "https://api.github.com/repos/GTNewHorizons/GTNewHorizons.github.io/contents/public/versions.json";
     public const string DownloadPage = "https://www.gtnewhorizons.com/downloads/";
     public const string GithubSite = "https://github.com/GTNewHorizons/GTNewHorizons.github.io/blob/master/public/versions.json";
-    public const string VersionPattern = @"\d{1,3}\.\d{1,3}\.\d{1,3}(?:-(?:beta|rc)-?\d{1,3})?";
-    private static readonly Regex Published = new("^" + VersionPattern + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    public const string VersionPattern = @"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-(?:beta|rc)-?[0-9]{1,3})?";
+    private static readonly Regex Published = new("^" + VersionPattern + @"\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    public static bool KnownVersion(string version) => Published.IsMatch(version) && Number(version) != null;
     private static readonly Regex ChangeLink = new(@"https://github\.com/GTNewHorizons/DreamAssemblerXXL/blob/[A-Za-z0-9_./%\-]+\.md");
     public static HttpClient CreateClient()
     {

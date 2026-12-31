@@ -58,13 +58,15 @@ public static class Choices
         foreach (var dir in Directory.EnumerateDirectories(saves))
         {
             control?.Check(token);
-            if (Format.Names.Equals(Path.GetFileName(dir), "NEI")) continue;
             Paths.Regular(dir);
-            if (File.Exists(Path.Combine(dir, "level.dat")) || File.Exists(Path.Combine(dir, "level.dat_old")))
+            if (IsWorld(dir))
                 result.Add(Path.GetFileName(dir));
         }
         return result.Order(Format.Names).ToArray();
     }
+
+    internal static bool IsWorld(string folder) =>
+        File.Exists(Path.Combine(folder,"level.dat")) || File.Exists(Path.Combine(folder,"level.dat_old"));
 
     public static bool IsConfig(string relative)
     {

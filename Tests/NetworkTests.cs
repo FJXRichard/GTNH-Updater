@@ -18,10 +18,12 @@ internal static class NetworkTests
         Directory.CreateDirectory(s.Cache);
         File.WriteAllBytes(path+".part",data.Take(101).ToArray());
         AppStorage.WriteJson(path+".part.json",new Partial(cp.Url,data.Length,"\"abc\"",[101]));
-        var item=await d.Fetch(cp,null,false,_=>{},default);
-        check(handler.Start==101 && File.ReadAllBytes(path).SequenceEqual(data),"valid range resume from exact byte offset");
-        check(d.List(catalog).Single().Temporary,"temporary packages tracked");
-        d.RemoveTemporary(item);
+        using (var lease=await d.Acquire(cp,null,false,_=>{},default))
+        {
+            check(handler.Start==101 && File.ReadAllBytes(path).SequenceEqual(data),"valid range resume from exact byte offset");
+            check(d.List(catalog).Single().Temporary,"temporary packages tracked");
+            d.RemoveTemporary(lease);
+        }
         check(!File.Exists(path),"no automatic package left after consumption");
         var target=s.Target(Side.Client) with{LocalZip="",Groups=["keys"]};
         var plan=await new Planner(catalog,d).Preview(new(){Version="2.9.3",Targets=[target]},_=>{},default);
@@ -29,15 +31,17 @@ internal static class NetworkTests
         check(!File.Exists(path) && Directory.Exists(installed.Targets[0].Destination),"end-to-end automatic install cleans managed cache");
         var full=await new Updater(catalog,d).DownloadOnly(new(){Version="2.9.3",Targets=[target]},_=>{},default);
         check(full.Kind=="download" && File.Exists(path),"explicit download is retained");
-        d.ClearTemporary(catalog);
+        await d.ClearTemporary(catalog,d.List(catalog));
         check(File.Exists(path) && d.List(catalog).Length==1,"cleanup never removes explicit download");
-        var kept=await d.Fetch(cp,null,false,_=>{},default);
-        d.RemoveTemporary(kept);
-        check(kept.FromCache && File.Exists(path),"revalidating existing download does not mark it temporary");
+        using (var kept=await d.Acquire(cp,null,false,_=>{},default))
+        {
+            d.RemoveTemporary(kept);
+            check(kept.File.FromCache && File.Exists(path),"revalidating existing download does not mark it temporary");
+        }
         var second=new Downloads(client,Path.Combine(s.Root,"another-cache"));
         handler.WrongRange=true;
         await reject(()=>second.Fetch(cp,null,false,_=>{},default),"bad content range rejected");
-        second.ClearTemporary(catalog);
+        await second.ClearTemporary(catalog,second.List(catalog));
         check(Directory.GetFiles(second.DirectoryPath).Length==0,"interrupted downloads can be cleaned");
         handler.WrongRange=false;
         handler.IgnoreRanges=true;
@@ -45,10 +49,52 @@ internal static class NetworkTests
         var fullStream=await second.Fetch(cp,null,false,_=>{},default);
         check(fullStream.Bytes==data.Length && handler.FullGets==1 && !handler.FailOneProbe,
             "retry transient HEAD failure and fall back to a single GET if server ignores Range");
-        second.RemoveTemporary(fullStream);
+        var confirmed=second.List(catalog);
+        var replacement=File.ReadAllBytes(fullStream.Path);
+        replacement[^1]^=1;
+        File.WriteAllBytes(fullStream.Path,replacement);
+        File.SetLastWriteTimeUtc(fullStream.Path,new DateTime(confirmed[0].Modified,DateTimeKind.Utc));
+        check(await second.ClearTemporary(catalog,confirmed)==0 && File.Exists(fullStream.Path),
+            "cleanup keeps a changed ZIP even with matching length and timestamp");
+        var missing=new Downloads(client,Path.Combine(s.Root,"untracked"));
+        Directory.CreateDirectory(missing.DirectoryPath);
+        string manual=Path.Combine(missing.DirectoryPath,cp.FileName);
+        File.WriteAllBytes(manual,data);
+        await reject(()=>missing.Fetch(cp,null,false,_=>{},default),"untracked file cannot masquerade as a managed download");
+        check((await missing.Fetch(cp,manual,false,_=>{},default)).FromCache &&
+            await missing.ClearTemporary(catalog,missing.List(catalog))==0 && File.Exists(manual),
+            "an explicitly selected ZIP still works and is preserved");
+        await VerifyRecovery(s,catalog,cp,data,check,reject);
         using var gh=new HttpClient(new GithubHandler(cp));
         var fallback=await new CatalogService(gh,new AppStorage(Path.Combine(s.Root,"catalog"))).Refresh(default);
         check(!fallback.Offline && fallback.Source.Contains("GitHub") && fallback.Releases[0].Version=="2.9.3","official GitHub fallback includes only valid stable releases");
+    }
+
+    private static async Task VerifyRecovery(Verification.Sandbox s,Catalog catalog,Package cp,byte[] data,
+        Action<bool,string> check,Func<Func<Task>,string,Task> reject)
+    {
+        var damaged=(byte[])data.Clone();
+        damaged[damaged.AsSpan().IndexOf(new byte[]{80,75,1,2})+16]^=1;
+        var handler=new ArchiveHandler(damaged){NoHead=true};
+        using var client=new HttpClient(handler);
+        var d=new Downloads(client,Path.Combine(s.Root,"recovery"));
+        var planner=new Planner(catalog,d);
+        var engine=new Updater(catalog,d);
+        var request=new Request{Version=cp.Version,Targets=[s.Target(Side.Client) with{LocalZip="",Groups=[]}]};
+        var first=await planner.Preview(request,_=>{},default);
+        check(first.Sides[0].DownloadBytes==data.Length && handler.Probes==1,"one-byte GET probe when HEAD is unsupported");
+        await reject(()=>engine.Execute(first,true,_=>{},default),"central directory checksum failure stops installation");
+        check(!Directory.EnumerateFileSystemEntries(d.DirectoryPath).Any() && !Directory.Exists(first.Sides[0].Destination),
+            "a failed CRC discards only the owned temporary ZIP and stage");
+        data.CopyTo(damaged,0);
+        var second=await planner.Preview(request,_=>{},default);
+        check((await engine.Execute(second,true,_=>{},default)).Status=="ok","retry downloads a fresh valid ZIP after CRC failure");
+        using var lease=await d.Acquire(cp,null,false,_=>{},default);
+        string path=lease.File.Path;
+        File.Move(path,path+".old");
+        File.WriteAllBytes(path,data);
+        await reject(()=>Task.FromResult(d.RemoveTemporary(lease)),"temporary cleanup checks the file handle identity after replacement");
+        check(File.Exists(path) && File.Exists(path+".old"),"both files survive a name swap");
     }
     // Exercise the real transfer loop without a network request.
     private static async Task VerifyInFlightControls(Package package,string cache,Action<bool,string> check)
@@ -104,11 +150,20 @@ internal static class NetworkTests
     {
         public long Start;
         public bool WrongRange;
-        public bool FailOneProbe,IgnoreRanges;
-        public int FullGets;
+        public bool FailOneProbe,IgnoreRanges,NoHead;
+        public int FullGets,Probes;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req,CancellationToken token)
         {
             bool head=req.Method==HttpMethod.Head;
+            if(head&&NoHead)return Task.FromResult(new HttpResponseMessage(HttpStatusCode.MethodNotAllowed));
+            if(!head && req.Headers.Range?.Ranges.Single().To==0)
+            {
+                Probes++;
+                var one=new HttpResponseMessage(HttpStatusCode.PartialContent){Content=new ByteArrayContent(data,0,1)};
+                one.Headers.ETag=new EntityTagHeaderValue("\"abc\"");
+                one.Content.Headers.ContentRange=new ContentRangeHeaderValue(0,0,data.Length);
+                return Task.FromResult(one);
+            }
             if(head && FailOneProbe){FailOneProbe=false;throw new HttpRequestException("interrupted");}
             if(!head && IgnoreRanges)
             {

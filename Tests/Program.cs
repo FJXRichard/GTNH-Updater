@@ -67,6 +67,11 @@ Check(offline.Offline && offline.Warning!=null,"failed endpoints have a visible 
 var lookup = Instances.Discover(s.Roots,[]);
 Check(lookup.Length==2 && lookup.All(i=>i.Java==JavaKind.Modern && i.Version=="2.9.2"),"auto discovery for Prism and server");
 Check(Instances.Inspect(s.Game,Side.Client).Root==s.Client,".minecraft selection resolves launcher root");
+var legacy=Path.Combine(s.Root,"Legacy");
+Sandbox.Put(legacy,Instances.VersionFile,"S:ModPackVersion=2.9.2");
+Sandbox.Put(legacy,"mods/pack.jar","jar");
+Sandbox.Put(legacy,"patches/ordinary.json","{}");
+Check(Instances.Inspect(legacy,Side.Client).Java==JavaKind.Legacy,"a patches folder alone does not imply Java 17");
 var plain=Path.Combine(s.Root,"Standalone Game");
 Sandbox.Put(plain,Instances.VersionFile,"S:ModPackVersion=2.9.2");
 Sandbox.Put(plain,"mods/lwjgl3ify-1.0.jar","mod");
@@ -145,6 +150,8 @@ var only=await Preview(client with{Groups=["bookmarks"]});
 Check(only.Sides.Single().Files.All(f=>f.Relative.StartsWith("saves/NEI")),"NEI standalone selection");
 var selected=client with{Worlds=["测试世界"],Configs=["config/Example.cfg","config/Personal.json"],Mods=["toolbox-2.2.1.jar","CorePack-1.0.jar"],BaselineZip=s.Baseline};
 var plan=await Preview(selected,server);
+Check(plan.Sides[0].Worlds.SequenceEqual(new[]{"测试世界"}) && plan.Sides[1].Worlds.SequenceEqual(new[]{"Factory 世界"}) &&
+    plan.Sides.All(x=>x.ExpandedBytes>0),"preview identifies actual worlds and local ZIP expanded sizes");
 Check(plan.Sides.All(p=>!Directory.Exists(p.Destination) && p.FileCount>0 && p.MigrationBytes>0),"preview has exact sizes with no writes");
 Check(!JsonSerializer.Serialize(plan,Format.Json).Contains("r.0.1.mca"),"preview payload never sends world file lists to the UI");
 Unchanged("preview");
@@ -172,11 +179,16 @@ catch(OperationCanceledException ex) when(cts.IsCancellationRequested && ex.Canc
 Check(plan.Sides.All(p=>!Directory.Exists(p.Destination)),"publish waits for both sides");
 NoStage();Unchanged("cancellation");
 var failed=await Preview(selected,server);
+var oldWrite=File.GetLastWriteTimeUtc(s.ServerFile);
+File.SetLastWriteTimeUtc(s.ServerFile,oldWrite.AddMinutes(-5));
+await RejectAsync(()=>updater.Execute(failed,true,Silent,default),"server package changed since preview even if it still parses");
+File.SetLastWriteTimeUtc(s.ServerFile,oldWrite);
 File.WriteAllText(s.ServerFile,"invalid");
 await RejectAsync(()=>updater.Execute(failed,true,Silent,default),"server archive damaged after preview");
 Check(failed.Sides.All(p=>!Directory.Exists(p.Destination)),"no first-side partial publish");
 NoStage();Unchanged("archive failure");
 Sandbox.Pack(s.ServerFile,Side.Server);
+plan=await Preview(selected,server);
 Sandbox.Put(s.Game,"saves/测试世界/new.dat","external change");
 await RejectAsync(()=>updater.Execute(plan,true,Silent,default),"source changed after preview");
 File.Delete(Path.Combine(s.Game,"saves/测试世界/new.dat"));
@@ -239,7 +251,43 @@ s.Storage.Record(result);s.Storage.Record(stand);
 Check(s.Storage.History().Length==1 && s.Storage.History()[0].Targets.Length==1,"only one operation record");
 NoStage();
 await NetworkTests.Run(s,catalog,Check,RejectAsync);
+await VerifyWorldSelection();
 Console.WriteLine($"PASS {count} checks");
+
+async Task VerifyWorldSelection()
+{
+    using var box=new Sandbox();
+    var source=box.Target(Side.Server);
+    var player=box.Target(Side.Client);
+    Sandbox.Put(box.Server,"server.properties","level-name=blueprints/Real\\\n    World\nserver-port=23456");
+    Sandbox.Put(box.Server,"blueprints/keep.txt","template");
+    Sandbox.Put(box.Server,"blueprints/RealWorld/level.dat_old","nested level");
+    Sandbox.Put(box.Server,"blueprints/RealWorld/session.lock","lock");
+    Sandbox.Put(box.Server,"blueprints/RealWorld/logs/payload.old","world data");
+    Sandbox.Put(box.Game,"saves/NEI/level.dat","an actual world");
+    Sandbox.Put(box.Game,"saves/NEI/session.lock","lock");
+    string originalServer=Sandbox.Fingerprint(box.Server), originalClient=Sandbox.Fingerprint(box.Client);
+    var excluded=await Preview(source with{Groups=["serverData"]},player with{Groups=["bookmarks"]});
+    var first=await updater.Execute(excluded,true,Silent,default);
+    Check(Read(first.Targets[0].Destination,"blueprints/keep.txt")=="template" &&
+        !Directory.Exists(Path.Combine(first.Targets[0].Destination,"blueprints/RealWorld")),
+        "server data cannot silently select a nested world");
+    Check(!Directory.Exists(Path.Combine(first.Targets[1].Destination,".minecraft/saves/NEI")),
+        "bookmarks alone cannot select a real world named NEI");
+    var included=await Preview(source,player with{Worlds=["NEI"]});
+    var second=await updater.Execute(included,true,Silent,default);
+    var serverOut=second.Targets[0].Destination;
+    var clientOut=second.Targets[1].Destination;
+    Check(Instances.WorldName(serverOut)=="blueprints/RealWorld" && Read(serverOut,"blueprints/RealWorld/logs/payload.old")=="world data" &&
+        !Exists(serverOut,"blueprints/RealWorld/session.lock"),"nested server world copied exactly once with world rules");
+    Check(Read(clientOut,".minecraft/saves/NEI/level.dat")=="an actual world" &&
+        !Exists(clientOut,".minecraft/saves/NEI/session.lock"),"a real world named NEI follows world selection");
+    Check(Sandbox.Fingerprint(box.Server)==originalServer && Sandbox.Fingerprint(box.Client)==originalClient,
+        "unusual world names leave both source instances untouched");
+    Sandbox.Put(box.Game,Instances.VersionFile,"S:ModPackVersion=2.9.2-experimental");
+    Sandbox.Put(box.Game,"changelog from 2.9.1 to 2.9.2.md","old changelog");
+    await RejectAsync(()=>Preview(player),"unknown source builds cannot use an old changelog to permit world migration");
+}
 
 internal sealed class RejectAll : HttpMessageHandler
 {

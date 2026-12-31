@@ -17,6 +17,14 @@ public static class Paths
     [DllImport("kernel32.dll",SetLastError=true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle,out HandleInfo info);
 
+    internal static bool SameFile(FileStream verified,FileStream current)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        return GetFileInformationByHandle(verified.SafeFileHandle,out var a)
+            && GetFileInformationByHandle(current.SafeFileHandle,out var b)
+            && a.Serial==b.Serial && a.IndexHi==b.IndexHi && a.IndexLo==b.IndexLo;
+    }
+
     // A resumed download is the only pre-existing binary file opened for writing.
     internal static void SingleLink(FileStream file)
     {

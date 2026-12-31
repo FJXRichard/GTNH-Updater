@@ -187,23 +187,9 @@ public static class ConfigMerge
     {
         var path=Path.Combine(stage,"server.properties");
         string text = File.Exists(path) ? File.ReadAllText(path,Encoding.Latin1) : "";
-        var lines = Lines(text).ToList();
-        if (side.Target.Groups.Contains("world") && !side.Target.Groups.Contains("properties"))
-        {
-            var world = side.Source.World!;
-            var escaped = string.Concat(world.Select(c=>c>126 || c==' ' ? "\\u"+((int)c).ToString("X4") : c.ToString()));
-            lines.RemoveAll(l=>Regex.IsMatch(l,@"^\s*level-name(?:\s|=|:)"));
-            lines.Add("level-name="+escaped);
-        }
-        if (side.Target.Groups.Contains("properties"))
-        {
-            for (int i=0;i<lines.Count;i++)
-            {
-                if (Regex.IsMatch(lines[i],@"^motd=GT:\s*New Horizons\s+"+Regex.Escape(side.Source.Version)+"$",RegexOptions.IgnoreCase))
-                    lines[i]="motd=GT:New Horizons "+side.Package.Version;
-            }
-        }
-        string result = string.Join(Newline(text),lines);
+        bool properties=side.Files.Any(f=>f.Group=="properties" && Format.Names.Equals(f.Relative,"server.properties"));
+        string result = ServerProperties.Rewrite(text,side.Target.Groups.Contains("world")&&!properties ? side.Source.World : null,
+            properties ? side.Source.Version : null,side.Package.Version);
         if (result != text) File.WriteAllText(path,result,Encoding.Latin1);
         if (side.Target.Groups.Contains("world") && !Format.Names.Equals(Instances.WorldName(stage),side.Source.World))
             throw new InvalidDataException("服务器配置未指向迁移的世界，已停止发布。");

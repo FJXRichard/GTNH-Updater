@@ -28,10 +28,9 @@ internal static class Migration
         var selectedMods = plan.Files.Any(f=>f.Action==FileAction.Mod);
         var packMods = selectedMods ? ModInventory.Read(game,control,token) : [];
         var oldMods = selectedMods ? ModInventory.Read(plan.Source.Game,control,token,plan.Target.Mods) : [];
-        var worlds = plan.Files.Where(f=>f.Group=="worlds").Select(f=>string.Join('/',f.Relative.Split('/').Take(2))).Distinct(Format.Names).ToList();
-        if (plan.Target.Groups.Contains("world") && plan.Source.World != null) worlds.Add(plan.Source.World);
-        foreach (var folder in worlds)
+        foreach (var world in plan.Worlds)
         {
+            string folder=plan.Source.Side==Side.Client?"saves/"+world:world;
             string dir = Paths.Under(game,folder);
             if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any())
                 throw new InvalidDataException($"新包已包含同名世界，停止合并：{folder}");

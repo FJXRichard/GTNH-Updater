@@ -121,6 +121,7 @@ internal sealed partial class AppWindow
     private async Task Preview()
     {
         if(Busy||checking||Chosen==null)return;
+        plan=null;
         var selection=Selected();
         foreach(var t in selection)
         {
@@ -138,7 +139,11 @@ internal sealed partial class AppWindow
     }
     private async Task Execute(bool acknowledged)
     {
-        if(plan==null||!acknowledged||Busy||plan.Busy)return;
+        if(plan==null||!acknowledged||Busy||checking||plan.Busy)return;
+        if(Chosen?.Version!=plan.Version || !Selected().SequenceEqual(plan.Sides.Select(s=>s.Target)))
+        {
+            InvalidatePreview();Render(false);return;
+        }
         var approved=plan;
         plan=null;
         var result=await RunJob("更新 GTNH "+approved.Version,(control,report,token)=>{
@@ -179,14 +184,16 @@ internal sealed partial class AppWindow
             }
             Add("原实例",side.Source.Root);Add("新实例",side.Destination);
             Add("安装包",side.Target.LocalZip.Length>0?side.Target.LocalZip:side.Package.FileName+(side.Local?"（已下载）":""));
-            if(k==Side.Server&&side.Target.Groups.Contains("world"))Add("世界",side.Source.World!);
+            Add("Java 包",JavaLabel(side.Package.Java,Chosen));
+            Add("迁移世界",side.Worlds.Length==0?"无":side.Worlds.Length<=4?string.Join("、",side.Worlds):
+                $"{side.Worlds.Length} 个，展开迁移明细查看");
             Add("目标盘可用",Format.Bytes(side.FreeSpace));
             if(k==Side.Client&&launcher?.SupportsInstances==true&&!CanLaunch(side.Destination))
                 data.Children.Add(Notice("新目录不在启动器的实例库内，完成后需手动导入。",true).Margin(0,8));
             var list=Stack();
             foreach(var total in side.Totals)
                 list.Children.Add(LineUp(null,Text(total.Name,13),Small($"{total.Files:N0} 个文件   ·   {Format.Bytes(total.Bytes)}")).Margin(0,5));
-            var picked=(side.Target.Worlds??[]).Concat(side.Target.Mods).Concat(side.Target.Configs).ToArray();
+            var picked=side.Worlds.Concat(side.Target.Mods).Concat(side.Target.Configs).ToArray();
             foreach(string item in picked.Take(100))list.Children.Add(Small(item).Margin(2,4));
             if(picked.Length>100)list.Children.Add(Small("其余项目可返回迁移选项查看。"));
             var toggle=Btn($"迁移明细   ·   {side.FileCount:N0} 个文件   ·   {Format.Bytes(side.MigrationBytes)}",

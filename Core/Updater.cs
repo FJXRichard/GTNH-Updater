@@ -40,6 +40,7 @@ public sealed class Updater(Catalog catalog, Downloads downloads)
                 token.ThrowIfCancellationRequested();
                 var side = plan.Sides[i];
                 var progress = Scaled(report,i,plan.Sides.Length,false);
+                side.InputZip?.Recheck();
                 using var lease=await downloads.Acquire(side.Package,side.Target.LocalZip,false,progress,token);
                 var package=lease.File;
                 var targetParent = Path.GetDirectoryName(side.Destination)!;
@@ -55,10 +56,22 @@ public sealed class Updater(Catalog catalog, Downloads downloads)
                 {
                     Downloads.EnsureSpace(stage,archive.Bytes+side.MigrationBytes);
                     var meter = new ProgressMeter(side.Source.Side,progress);
-                    archive.Process(stage,(current,max)=>meter.Emit("extract","展开并校验官方文件",current,max),token,downloads.Control);
+                    try
+                    {
+                        archive.Process(stage,(current,max)=>meter.Emit("extract","展开并校验官方文件",current,max),token,downloads.Control);
+                    }
+                    catch(InvalidDataException error) when(string.IsNullOrWhiteSpace(side.Target.LocalZip))
+                    {
+                        // A temporary ZIP is structurally checked before staging. An entry
+                        // can still fail CRC during extraction. Do not keep reusing it.
+                        if(downloads.RemoveTemporary(lease))
+                            throw new InvalidDataException(error.Message+" 已清理损坏的临时包，重新预览后可再次下载。",error);
+                        throw;
+                    }
                     var game = archive.GameFolder.Length==0 ? stage : Paths.Under(stage,archive.GameFolder);
                     token.ThrowIfCancellationRequested();
-                    using var baselineStream = string.IsNullOrWhiteSpace(side.Target.BaselineZip) ? null : File.OpenRead(side.Target.BaselineZip);
+                    side.DefaultsZip?.Recheck();
+                    using var baselineStream = side.DefaultsZip==null ? null : File.OpenRead(side.DefaultsZip.Path);
                     using var baseline = baselineStream == null ? null : PackArchive.Open(baselineStream,
                         new Package(side.Source.Side,side.Source.Java,side.Source.Version,""),downloads.Control,token);
                     result = Migration.Apply(side,stage,game,package,baseline,progress,token,downloads.Control);
@@ -68,7 +81,7 @@ public sealed class Updater(Catalog catalog, Downloads downloads)
                 // Delete only a managed, temporary package, never a user-supplied ZIP or an explicit download.
                 if (string.IsNullOrWhiteSpace(side.Target.LocalZip))
                 {
-                    try { downloads.RemoveTemporary(package); }
+                    try { downloads.RemoveTemporary(lease); }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                     { warnings.Add($"临时包未能自动清理：{package.Package.FileName}"); }
                     downloads.Control.Check(token);

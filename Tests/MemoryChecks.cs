@@ -30,6 +30,18 @@ internal static class MemoryChecks
         Assert(top.Resolve(Side.Server,JavaKind.Legacy).Url.Contains("_Server_Java_8."),"legacy selection");
         Assert(!catalog.Choose("2.9.0-RC-2",[(Side.Client,JavaKind.Modern)]).Stable,"opt-in release candidate");
         Assert(CatalogService.Compare("2.10.0","2.9.3")>0&&CatalogService.Compare("2.9.0","2.9.0-RC-2")>0,"numeric version ordering");
+        Assert(!CatalogService.KnownVersion("2.9.3-nightly") && !CatalogService.KnownVersion("2.9") &&
+            CatalogService.KnownVersion("2.9.3-rc-2"),"a version prefix alone cannot authorize world migration");
+        Assert(ServerProperties.World("level-name=Old\nmotd=Text\\\n level-name=Ignored\n")=="Old",
+            "fake world name in a continued MOTD is ignored");
+        Assert(ServerProperties.World("#level-name=ignored\n level-name: One\nlevel\\u002dname \t= New\\\r\n  \\ World\\u4e16")=="New World世",
+            "logical properties use the last escaped key and its continued value");
+        Assert(ServerProperties.World("level-name=Build\\\\\nother=1")=="Build\\",
+            "an even number of trailing escapes does not start a continuation");
+        Reject(()=>ServerProperties.World("level-name=world\\u12ZZ"),"refuse malformed world escapes");
+        var propertyText=ServerProperties.Rewrite("level-name=Old\\\n  World\nmotd=Hi\\\n  level-name=not-a-key\n", "工厂 1",null,"2.9.3");
+        Assert(ServerProperties.World(propertyText)=="工厂 1" && !propertyText.Contains("  World") &&
+            propertyText.Contains("level-name=not-a-key"),"update the whole logical entry and preserve unrelated lines");
         var cp=top.Resolve(Side.Client,JavaKind.Modern);
         Assert(!CatalogService.Trusted(cp with{Url=cp.Url.Replace("downloads.","other.")}),"unexpected host rejected");
         Assert(!CatalogService.Trusted(cp with{Side=Side.Server}),"wrong package type rejected");

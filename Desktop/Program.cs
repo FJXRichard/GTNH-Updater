@@ -183,7 +183,6 @@ internal sealed partial class AppWindow : Window
             return;
         }
         if(closingSave){e.Cancel=true;return;}
-        if(leaving){lifetime.Cancel();return;}
         leaving=true;lifetime.Cancel();persist.Stop();
         if(!saving.IsCompleted || dirty)
         {
@@ -218,12 +217,20 @@ internal sealed partial class AppWindow : Window
         launcher=info;
         detectedLibrary=info is {SupportsInstances:true,Connected:true} && Directory.Exists(info.InstanceRoot)?info.InstanceRoot:"";
     }
+    private void InvalidatePreview()
+    {
+        plan=null;
+        if(current!=View.Review)return;
+        current=View.Home;
+        transient="更新条件已变化，请核对后重新预览。";
+    }
     private async Task Scan(bool discover=true,bool notify=true)
     {
         if(Busy||leaving)return;
         scanning=true;
         transient=null;
-        if(discover)Render(true);
+        InvalidatePreview();
+        Render(true);
         try
         {
             var snapshot=settings with{Saved=targets.Values.ToArray()};
@@ -242,6 +249,7 @@ internal sealed partial class AppWindow : Window
                     if(match!=null)targets[k]=targets[k] with{Source=match.Root,Enabled=initial||targets[k].Enabled};
                     else if(initial&&results.Length>0)targets[k]=targets[k] with{Enabled=false};
                 }
+                Changed();
                 if(notify)transient=$"已找到 {results.Length} 个 GTNH 实例。请核对需要更新的目录。";
             }
         }
@@ -251,13 +259,14 @@ internal sealed partial class AppWindow : Window
     private async Task RefreshCatalog()
     {
         if(checking||Busy||leaving)return;
-        checking=true;transient=null;Render(true);
+        checking=true;transient=null;InvalidatePreview();Render(true);
         try
         {
             var result=await Task.Run(()=>service.Refresh(lifetime.Token),lifetime.Token);
             if(leaving)return;
             catalog=result;
-            if(manual.Length>0&&!result.Releases.Any(r=>r.Version==manual))manual="";
+            // Keep an explicit choice pinned even when an offline list lacks it.
+            // A different pack must never silently become the target.
         }
         catch(Exception e)
         {

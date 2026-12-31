@@ -11,6 +11,26 @@ public sealed record SidePlan(Target Target, Installation Source, string Destina
 {
     public long MigrationBytes => Totals.Sum(t => t.Bytes);
     public int FileCount => Files.Length;
+    public string[] Worlds {get;init;}=[];
+    public long? ExpandedBytes {get;init;}
+    internal FileSnapshot? InputZip {get;init;}
+    internal FileSnapshot? DefaultsZip {get;init;}
+}
+
+internal sealed record FileSnapshot(string Path,long Bytes,long Modified)
+{
+    internal static FileSnapshot Read(string path)
+    {
+        var full=Paths.Full(path);
+        Paths.CheckParents(System.IO.Path.GetDirectoryName(full)!);
+        Paths.Regular(full);
+        var file=new FileInfo(full);
+        return new(full,file.Length,file.LastWriteTimeUtc.Ticks);
+    }
+    internal void Recheck()
+    {
+        if(Read(Path)!=this)throw new IOException($"ZIP 自预览后已变化，请重新预览：{Path}");
+    }
 }
 
 public sealed record Plan(string Id, string Version, bool Stable, SidePlan[] Sides)
@@ -67,7 +87,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             if (t.Groups.Any(g => !Choices.For(t.Side).Any(c => c.Key == g))) throw new InvalidDataException("存在无法识别的迁移选项。");
             if (Has(t, "world") || Has(t, "worlds"))
             {
-                if (CatalogService.Number(input.Version) == null || CatalogService.Compare(input.Version,release.Version) > 0)
+                if (!CatalogService.KnownVersion(input.Version) || CatalogService.Compare(input.Version,release.Version) > 0)
                     throw new InvalidOperationException("不能向旧版或版本未知的环境迁移世界。可先取消勾选世界，或仅下载安装包。");
             }
             if (!release.Stable) notes.Add("你选择了测试版。请先检查模组和存档兼容性。");
@@ -76,11 +96,12 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             if (input.Java != p.Java) notes.Add("Java 类型已变化，旧启动器的 Java 路径不会迁移。");
             if (t.Mods.Length > 0) notes.Add("额外模组将检查名称和模组 ID 冲突，仍需自行确认兼容性与两端要求。");
             if (t.Configs.Length > 0) notes.Add("自选配置合并同名键。整合包中不存在的自选文件会整份复制。");
+            FileSnapshot? defaultsZip=null;
             if (!string.IsNullOrWhiteSpace(t.BaselineZip))
             {
                 var baselineFile = Paths.Full(t.BaselineZip);
                 if (sources.Any(src=>Paths.Inside(baselineFile,src.Root))) throw new InvalidDataException("请从实例外选择旧版官方 ZIP。");
-                Paths.Regular(baselineFile);
+                defaultsZip=FileSnapshot.Read(baselineFile);
                 using var baselineStream = File.OpenRead(baselineFile);
                 using var archive = PackArchive.Open(baselineStream,new(p.Side,input.Java,input.Version,""),control,token);
                 notes.Add("已核对旧版官方 ZIP。配置合并时会跳过能确认的旧版默认值。");
@@ -88,18 +109,21 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             if (t.Side == Side.Server && !Has(t,"world")) notes.Add("未选择服务器世界。首次启动时将创建新世界。");
             if (t.Side == Side.Server && !Has(t,"properties")) notes.Add("未选择服务器参数。将使用新版默认参数，迁移世界时保留原世界名。");
             if (t.Side == Side.Client && Has(t,"worlds") && t.Worlds is {Length:0}) throw new InvalidDataException("请至少勾选一个世界，或取消单人世界迁移。");
-            bool local = !string.IsNullOrWhiteSpace(t.LocalZip) || downloads.Has(p);
+            bool manual = !string.IsNullOrWhiteSpace(t.LocalZip);
+            bool local = manual || downloads.Cached(p)!=null;
             long size = 0;
-            if (!string.IsNullOrWhiteSpace(t.LocalZip))
+            long? expanded=null;
+            FileSnapshot? inputZip=null;
+            if (local)
             {
-                var file = Paths.Full(t.LocalZip);
+                var file = manual ? Paths.Full(t.LocalZip) : Paths.Under(downloads.DirectoryPath,p.FileName);
                 if (sources.Any(src => Paths.Inside(file,src.Root))) throw new InvalidDataException("请在实例之外选择官方 ZIP。");
-                Paths.Regular(file);
+                inputZip=FileSnapshot.Read(file);
                 using var stream = File.OpenRead(file);
                 using var zip = PackArchive.Open(stream,p,control,token);
                 size = stream.Length;
+                expanded=zip.Bytes;
             }
-            else if (local) size = new FileInfo(Path.Combine(downloads.DirectoryPath,p.FileName)).Length;
             else
             {
                 report(new("preview","获取官方包大小",t.Side));
@@ -116,7 +140,11 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             var totals = files.GroupBy(f=>f.Group).Select(g=>new GroupTotal(g.Key, Choices.For(t.Side).FirstOrDefault(c=>c.Key==g.Key)?.Title
                 ?? (g.Key == "mods" ? "额外模组" : "自选模组配置"),g.Count(),g.Sum(f=>f.Bytes))).ToArray();
             var disk = new DriveInfo(Path.GetPathRoot(destinations[i])!);
-            sides.Add(new(t,input,destinations[i],p,size,local,disk.AvailableFreeSpace,totals,notes.ToArray(),files));
+            sides.Add(new(t,input,destinations[i],p,size,local,disk.AvailableFreeSpace,totals,notes.ToArray(),files) {
+                InputZip=inputZip,DefaultsZip=defaultsZip,ExpandedBytes=expanded,
+                Worlds=t.Side==Side.Server ? (Has(t,"world") ? [input.World!] : []) :
+                    files.Where(f=>f.Group=="worlds").Select(f=>f.Relative.Split('/',3)[1]).Distinct(Format.Names).ToArray()
+            });
         }
         return new(Guid.NewGuid().ToString("N"), release.Version, release.Stable, sides.ToArray());
     }
@@ -137,6 +165,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
     {
         var files = new Dictionary<string,TransferFile>(Format.Names);
         var root = source.Game;
+        var serverWorld=source.World==null?null:Paths.Under(root,source.World);
         var choose = Choices.For(t.Side).Where(c=>Has(t,c.Key)).ToArray();
         var seen = new HashSet<string>(Format.Names);
         void Add(string key, string rel, FileAction action, bool required = false)
@@ -165,6 +194,9 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
         {
             string full = Paths.Under(root,relative);
             if (!File.Exists(full) && !Directory.Exists(full)) return;
+            // A custom server world may be a whole data group or nested inside it.
+            // Only the explicit world pass may enter it, even if other groups are on.
+            if (!isWorld && serverWorld!=null && Paths.Inside(full,serverWorld)) return;
             Paths.CheckParents(Path.GetDirectoryName(full)!);
             if (File.Exists(full)) { Add(key,relative,action); return; }
             var stack = new Stack<string>();
@@ -173,6 +205,8 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             {
                 control.Check(token);
                 Paths.Regular(folder);
+                if (!isWorld && (Format.Names.Equals(folder,serverWorld) ||
+                    (key!="archives" && Choices.IsWorld(folder)))) continue;
                 if (!seen.Add(folder)) continue;
                 foreach (var child in Directory.EnumerateFileSystemEntries(folder))
                 {
@@ -222,7 +256,7 @@ public sealed class Planner(Catalog catalog, Downloads downloads, string? client
             var relative = source.World ?? throw new InvalidDataException("找不到服务器世界名。");
             var world = Paths.Under(root,relative);
             Paths.CheckParents(world);
-            if (!File.Exists(Path.Combine(world,"level.dat")) && !File.Exists(Path.Combine(world,"level.dat_old")))
+            if (!Choices.IsWorld(world))
                 throw new InvalidDataException($"无法找到世界 {relative} 的 level.dat，请核对 level-name 或取消迁移世界。");
             Visit("world",relative,FileAction.Copy,true);
         }

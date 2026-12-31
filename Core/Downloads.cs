@@ -8,7 +8,8 @@ namespace Gtnh;
 public sealed record RemoteInfo(long Bytes, string? Tag, bool Ranges);
 internal sealed record Partial(string Url, long Bytes, string? Tag, long[] Offsets);
 internal sealed record Receipt(string Url, long Bytes, string Sha256, bool Temporary);
-public sealed record CacheItem(string Name, long Bytes, bool Incomplete, bool Temporary);
+public sealed record CacheItem(string Name, long Bytes, bool Incomplete, bool Temporary,
+    long Modified=0,string? Digest=null);
 
 internal sealed record PackageLease(PackageFile File, FileStream Stream) : IDisposable
 {
@@ -48,11 +49,35 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
         timeout.CancelAfter(TimeSpan.FromSeconds(25));
         using var request = new HttpRequestMessage(HttpMethod.Head, p.Url);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented or HttpStatusCode.Forbidden ||
+            (response.IsSuccessStatusCode && response.Content.Headers.ContentLength is null or 0))
+        {
+            // Some mirrors implement GET only. Never buffer the body of a probe,
+            // even if the server ignores the one-byte request.
+            using var probe=new HttpRequestMessage(HttpMethod.Get,p.Url);
+            probe.Headers.Range=new RangeHeaderValue(0,0);
+            using var result=await http.SendAsync(probe,HttpCompletionOption.ResponseHeadersRead,timeout.Token);
+            result.EnsureSuccessStatusCode();
+            if (result.StatusCode==HttpStatusCode.PartialContent)
+            {
+                var range=result.Content.Headers.ContentRange;
+                if (range is not {From:0,To:0} || !range.Unit.Equals("bytes",StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("服务器未正确返回安装包范围。");
+                return Metadata(result,range.Length,true);
+            }
+            if (result.StatusCode!=HttpStatusCode.OK) throw new InvalidDataException("服务器未返回完整的安装包信息。");
+            return Metadata(result,result.Content.Headers.ContentLength,false);
+        }
         response.EnsureSuccessStatusCode();
-        var size = response.Content.Headers.ContentLength;
+        return Metadata(response,response.Content.Headers.ContentLength,
+            response.Headers.AcceptRanges.Contains("bytes",StringComparer.OrdinalIgnoreCase));
+    }
+
+    private static RemoteInfo Metadata(HttpResponseMessage response,long? size,bool ranges)
+    {
         if (size is null or <= 0 or > Max) throw new InvalidDataException("官网返回的 ZIP 文件大小无效。");
         var etag = response.Headers.ETag is { IsWeak: false } tag ? tag.ToString() : null;
-        return new(size.Value, etag, etag != null && response.Headers.AcceptRanges.Contains("bytes"));
+        return new(size.Value, etag, etag != null && ranges);
     }
 
     private async Task<PackageLease> Inspect(Package p,string path,bool cached,bool fullCheck,
@@ -75,7 +100,18 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
         catch { input.Dispose();throw; }
     }
 
-    public bool Has(Package package)=>File.Exists(FileAt(package));
+    internal Receipt? Cached(Package package)
+    {
+        string path=FileAt(package);
+        if (!File.Exists(path)) return null;
+        Paths.Regular(path);
+        if (File.Exists(path+".receipt")) Paths.Regular(path+".receipt");
+        var stamp=AppStorage.Read<Receipt>(path+".receipt");
+        if (stamp==null || stamp.Url!=package.Url || stamp.Bytes!=new FileInfo(path).Length ||
+            stamp.Sha256 is not {Length:64})
+            throw new InvalidDataException($"缓存里存在同名文件，但下载记录缺失或不匹配。请移出该文件，或核实来源后手动选择本地 ZIP：{path}");
+        return stamp;
+    }
 
     public async Task<PackageFile> Fetch(Package p,string? local,bool keep,Action<ProgressInfo> update,CancellationToken token)
     {
@@ -90,23 +126,23 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
         var progress=new ProgressMeter(p.Side,update);
         void Check(long done,long total)=>progress.Emit("verify","核对整合包",done,total);
         if(!string.IsNullOrWhiteSpace(local))
-            return await Inspect(p,Paths.Full(local),true,keep,Check,token);
+        {
+            var source=Paths.Full(local);
+            Paths.CheckParents(Path.GetDirectoryName(source)!);
+            return await Inspect(p,source,true,keep,Check,token);
+        }
 
         string path=FileAt(p);
         Paths.OutsideGame(DirectoryPath);
         Directory.CreateDirectory(DirectoryPath);
-        if(File.Exists(path))
+        if(Cached(p) is { } stamp)
         {
             var opened=await Inspect(p,path,true,keep,Check,token);
             try
             {
-                var stamp=AppStorage.Read<Receipt>(path+".receipt");
-                if(stamp!=null)
-                {
-                    if(stamp.Url!=p.Url||stamp.Sha256!=opened.File.Sha256||stamp.Bytes!=opened.File.Bytes)
-                        throw new InvalidDataException($"下载文件已更改，请移出后重新下载：{path}");
-                    if(keep&&stamp.Temporary)AppStorage.WriteJson(path+".receipt",stamp with{Temporary=false});
-                }
+                if(!Format.Names.Equals(stamp.Sha256,opened.File.Sha256)||stamp.Bytes!=opened.File.Bytes)
+                    throw new InvalidDataException($"下载文件已更改，请移出后重新下载：{path}");
+                if(keep&&stamp.Temporary)AppStorage.WriteJson(path+".receipt",stamp with{Temporary=false});
                 return opened;
             }
             catch {opened.Dispose();throw;}
@@ -115,7 +151,16 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
         progress.Emit("download","连接 GTNH 官网",0,0);
         var remote=await Probe(p,token);
         string part=path+".part",journal=part+".json";
+        if(File.Exists(journal))Paths.Regular(journal);
+        if(File.Exists(path+".receipt"))
+        {
+            Paths.Regular(path+".receipt");
+            if(AppStorage.Read<Receipt>(path+".receipt")?.Url!=p.Url)
+                throw new IOException("无法核实同名下载记录，请检查缓存目录。");
+        }
         var previous=AppStorage.Read<Partial>(journal);
+        if(File.Exists(journal)&&previous?.Url!=p.Url)
+            throw new IOException($"无法核实同名续传记录，请检查缓存目录：{journal}");
         long offset=0;
         if(File.Exists(part))
         {
@@ -128,7 +173,6 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
                 && previous.Offsets is [long n] && n>0 && n<=length && length<=remote.Bytes)
                 offset=n;
         }
-        EnsureSpace(DirectoryPath,remote.Bytes-offset);
         var watch=Stopwatch.StartNew();
         long initial=offset,saved=-1;
         // One checkpoint per 64 MiB. A normal cancellation still records the
@@ -151,6 +195,7 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
                 File.Delete(part);
                 initial=0;saved=-1;
             }
+            EnsureSpace(DirectoryPath,remote.Bytes-offset);
             try
             {
                 using var file=new FileStream(part,offset==0?FileMode.CreateNew:FileMode.Open,offset==0?FileAccess.Write:FileAccess.ReadWrite,
@@ -181,7 +226,7 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
                 offset=0;
             }
             catch(Exception e) when(!token.IsCancellationRequested && attempt<2
-                && e is HttpRequestException or EndOfStreamException or OperationCanceledException)
+                && e is HttpRequestException or HttpIOException or EndOfStreamException or OperationCanceledException)
             {
                 await Task.Delay(1200*(attempt+1),token);
             }
@@ -226,10 +271,11 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
         var range=response.Content.Headers.ContentRange;
         if(remote.Ranges&&response.StatusCode==HttpStatusCode.OK && range==null)throw new RangeIgnoredException();
         if(remote.Ranges&&(response.StatusCode!=HttpStatusCode.PartialContent||range?.From!=start
+            ||!range.Unit.Equals("bytes",StringComparison.OrdinalIgnoreCase)
             ||range.To!=remote.Bytes-1||range.Length!=remote.Bytes
             ||(response.Headers.ETag!=null&&response.Headers.ETag.ToString()!=remote.Tag)))
             throw new InvalidDataException("下载源返回的文件范围与请求不一致。");
-        if(!remote.Ranges&&response.StatusCode!=HttpStatusCode.OK ||
+        if(!remote.Ranges&&(response.StatusCode!=HttpStatusCode.OK || range!=null) ||
             response.Content.Headers.ContentLength is long len && len!=remote.Bytes-start)
             throw new InvalidDataException("服务器返回的安装包长度不匹配。");
         await using var input=await response.Content.ReadAsStreamAsync(timeout.Token);
@@ -259,17 +305,23 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
             throw new IOException($"{drive.Name} 空间不足，需要 {Format.Bytes(needed)}，可用 {Format.Bytes(drive.AvailableFreeSpace)}。");
     }
 
-    public void RemoveTemporary(PackageFile file)
+    internal bool RemoveTemporary(PackageLease lease)
     {
+        var file=lease.File;
         string path = FileAt(file.Package);
-        if (!Format.Names.Equals(file.Path, path)) return;
-        var stamp = AppStorage.Read<Receipt>(path + ".receipt");
-        if (stamp is not {Temporary:true} || stamp.Url != file.Package.Url || stamp.Sha256 != file.Sha256) return;
-        if (!File.Exists(path)) return;
+        if (!Format.Names.Equals(file.Path, path)) return false;
         Paths.OutsideGame(DirectoryPath);
+        if (!File.Exists(path) || !File.Exists(path+".receipt")) return false;
+        Paths.Regular(path+".receipt");
+        var stamp = AppStorage.Read<Receipt>(path + ".receipt");
+        if (stamp is not {Temporary:true} || stamp.Url != file.Package.Url || stamp.Bytes!=file.Bytes ||
+            !Format.Names.Equals(stamp.Sha256,file.Sha256)) return false;
         Paths.Regular(path);
+        using var read=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+        if(!Paths.SameFile(lease.Stream,read))throw new IOException("缓存内的 ZIP 已经被替换，已保留该文件。");
         File.Delete(path);
         File.Delete(path + ".receipt");
+        return true;
     }
 
     public CacheItem[] List(Catalog catalog)
@@ -290,23 +342,35 @@ public sealed class Downloads(HttpClient http, string directory, UpdateControl? 
             var path = FileAt(p);
             if (!part && File.Exists(path) && AppStorage.Read<Receipt>(receipt) is { } stamp && stamp.Url == p.Url
                 && new FileInfo(path).Length==stamp.Bytes)
-                items.Add(new(p.FileName,stamp.Bytes,false,stamp.Temporary));
+                items.Add(new(p.FileName,stamp.Bytes,false,stamp.Temporary,File.GetLastWriteTimeUtc(path).Ticks,stamp.Sha256));
             if (part && File.Exists(path + ".part") && AppStorage.Read<Partial>(receipt)?.Url == p.Url)
-                items.Add(new(p.FileName + ".part", new FileInfo(path + ".part").Length, true, true));
+                items.Add(new(p.FileName + ".part", new FileInfo(path + ".part").Length, true, true,
+                    File.GetLastWriteTimeUtc(path+".part").Ticks));
         }
         return items.ToArray();
     }
 
-    public void ClearTemporary(Catalog catalog,CancellationToken token=default)
+    public async Task<int> ClearTemporary(Catalog catalog,CacheItem[] confirmed,CancellationToken token=default)
     {
-        foreach (var entry in List(catalog).Where(x => x.Temporary))
+        int deleted=0;
+        foreach (var entry in List(catalog).Where(x => x.Temporary && confirmed.Contains(x)))
         {
             var path = Paths.Under(DirectoryPath, entry.Name);
             Paths.Regular(path);
             Control.Check(token);
+            using var read=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete,
+                BufferSize,FileOptions.Asynchronous|FileOptions.SequentialScan);
+            if(read.Length!=entry.Bytes || File.GetLastWriteTimeUtc(path).Ticks!=entry.Modified)continue;
+            if(!entry.Incomplete && !Format.Names.Equals(entry.Digest,
+                await PackArchive.Digest(read,token,Control,(_,_)=>{})))continue;
+            Control.Check(token);
+            using var current=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+            if(!Paths.SameFile(read,current))continue;
             File.Delete(path);
             File.Delete(path + (entry.Incomplete ? ".json" : ".receipt"));
+            deleted++;
         }
+        return deleted;
     }
 }
 
